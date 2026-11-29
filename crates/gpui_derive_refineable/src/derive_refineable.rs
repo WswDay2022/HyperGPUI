@@ -264,25 +264,14 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         quote! {}
     };
 
-    let refinement_is_empty_conditions: Vec<TokenStream2> = fields
-        .iter()
-        .enumerate()
-        .map(|(i, field)| {
-            let name = &field.ident;
-
-            let condition = if is_refineable_field(field) {
-                quote! { self.#name.is_empty() }
-            } else {
-                quote! { self.#name.is_none() }
-            };
-
-            if i < fields.len() - 1 {
-                quote! { #condition && }
-            } else {
-                condition
-            }
-        })
-        .collect();
+    let refinement_is_empty_conditions = fields.iter().map(|field| {
+        let name = &field.ident;
+        if is_refineable_field(field) {
+            quote! { self.#name.is_empty() }
+        } else {
+            quote! { self.#name.is_none() }
+        }
+    });
 
     let refineable_is_superset_conditions: Vec<TokenStream2> = fields
         .iter()
@@ -483,7 +472,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
             #where_clause
         {
             fn is_empty(&self) -> bool {
-                #( #refinement_is_empty_conditions )*
+                true #( && #refinement_is_empty_conditions )*
             }
         }
 
