@@ -161,8 +161,7 @@ impl ApplicationHandle {
     /// is already inside an update; the app state is a `RefCell` and will panic on a
     /// double borrow.
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let cx = &mut *self.app.borrow_mut();
-        f(cx)
+        self.app.borrow_mut().update(f)
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
@@ -3144,6 +3143,26 @@ mod test {
     use std::{cell::RefCell, rc::Rc};
 
     use crate::{AppContext, TestAppContext};
+
+    #[test]
+    fn sync_p1_embedded_update_flushes_effects_before_returning() {
+        let cx = TestAppContext::single();
+        let handle = super::ApplicationHandle { app: cx.app };
+        let completed = Rc::new(std::cell::Cell::new(false));
+
+        let result = handle.update(|cx| {
+            let deferred = completed.clone();
+            cx.defer(move |_| deferred.set(true));
+            assert!(!completed.get());
+            42
+        });
+
+        assert_eq!(result, 42);
+        assert!(
+            completed.get(),
+            "the desktop host must observe deferred effects before returning"
+        );
+    }
 
     #[test]
     fn focus_cleanup_no_drop_effect_batch_does_not_scan_live_handles() {
