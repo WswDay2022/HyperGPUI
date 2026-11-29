@@ -27,8 +27,9 @@ test-support = [
 bench = ["test-support", "dep:criterion", "dep:hdrhistogram"]
 inspector = ["hgpui_macros/inspector"]
 leak-detection = ["backtrace"]
-wayland = []
-x11 = ["scap?/x11"]
+# Select the backend for this crate's examples and tests via the dev-dependency.
+wayland = ["hgpui_platform/wayland"]
+x11 = ["hgpui_platform/x11", "scap?/x11"]
 screen-capture = ["scap"]
 windows-manifest = ["dep:embed-resource"]
 input-latency-histogram = ["dep:hdrhistogram"]
@@ -156,7 +157,7 @@ backtrace.workspace = true
 smol.workspace = true
 collections = { workspace = true, features = ["test-support"] }
 env_logger.workspace = true
-hgpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
+hgpui_platform = { workspace = true, features = ["font-kit"] }
 lyon = { version = "1.0", features = ["extra"] }
 rand.workspace = true
 scheduler = { workspace = true, features = ["test-support"] }

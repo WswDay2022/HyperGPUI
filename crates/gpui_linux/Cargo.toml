@@ -43,6 +43,7 @@ x11 = [
   "x11-clipboard",
   "filedescriptor",
   "open",
+  "hgpui/x11",
   "scap?/x11",
 ]
 screen-capture = ["hgpui/screen-capture", "scap"]
