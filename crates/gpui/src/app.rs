@@ -579,7 +579,7 @@ impl SystemWindowTabController {
                 tabs.push(tab);
             }
         } else {
-            let new_group_id = controller.tab_groups.len();
+            let new_group_id = controller.tab_groups.keys().max().map_or(0, |id| id + 1);
             controller.tab_groups.insert(new_group_id, tabs);
         }
     }
@@ -3471,6 +3471,37 @@ mod test {
             });
             assert!(captured.contains(&existing.entity_id()) && captured.contains(&inserted.entity_id()));
             assert_eq!(*existing.read(cx), 3);
+        });
+    }
+
+    #[hgpui::test]
+    fn sync_p1_tab_group_creation_after_removal_preserves_survivors(cx: &mut TestAppContext) {
+        use super::{SystemWindowTab, SystemWindowTabController};
+        use crate::Empty;
+
+        let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
+        cx.update(|cx| {
+            for (index, window) in windows[..3].iter().enumerate() {
+                SystemWindowTabController::add_tab(
+                    cx,
+                    window.window_id(),
+                    vec![SystemWindowTab::new(index.to_string().into(), (*window).into())],
+                );
+            }
+            assert!(SystemWindowTabController::remove_tab(cx, windows[0].window_id()).is_some());
+            SystemWindowTabController::add_tab(
+                cx,
+                windows[3].window_id(),
+                vec![SystemWindowTab::new("New group".into(), windows[3].into())],
+            );
+
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups.len(), 3, "adding a group overwrote a live group");
+            for window in &windows[1..] {
+                let tabs = controller.tabs(window.window_id()).expect("live group must keep its tab");
+                assert_eq!(tabs.len(), 1);
+                assert_eq!(tabs[0].id, window.window_id());
+            }
         });
     }
 
