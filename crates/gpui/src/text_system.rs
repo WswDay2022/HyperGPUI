@@ -2,7 +2,7 @@ use crate::{
     Bounds, DevicePixels, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
     StrikethroughStyle, TextRenderingMode, UnderlineStyle, px,
 };
-use anyhow::{Context as _, anyhow};
+use anyhow::{Context as _, anyhow, ensure};
 use collections::FxHashMap;
 use core::fmt;
 use derive_more::{Add, Deref, FromStr, Sub};
@@ -332,8 +332,12 @@ impl TextSystem {
         if let Some(bounds) = raster_bounds.get(params) {
             Ok(*bounds)
         } else {
+            if params.raster_pixel_size()? == 0.0 {
+                return Ok(Bounds::default());
+            }
             let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
             let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
+            params.raster_buffer_len(bounds.size)?;
             raster_bounds.insert(params.clone(), bounds);
             Ok(bounds)
         }
@@ -344,8 +348,20 @@ impl TextSystem {
         params: &RenderGlyphParams,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         let raster_bounds = self.raster_bounds(params)?;
-        self.platform_text_system
-            .rasterize_glyph(params, raster_bounds)
+        if raster_bounds.size.width.0 == 0 || raster_bounds.size.height.0 == 0 {
+            return Ok((Size::default(), Vec::new()));
+        }
+        let (size, bytes) = self
+            .platform_text_system
+            .rasterize_glyph(params, raster_bounds)?;
+        // The actual bitmap can have subpixel padding that isn't part of the bounds.
+        let expected_len = params.raster_buffer_len(size)?;
+        ensure!(
+            expected_len > 0 && bytes.len() == expected_len,
+            "glyph raster returned {} bytes for {size:?} (expected {expected_len})",
+            bytes.len()
+        );
+        Ok((size, bytes))
     }
 
     /// Returns the dilation level to use for a glyph painted in the given color.
@@ -370,6 +386,160 @@ impl TextSystem {
     /// Reach the platform shaper from crate tests (e.g. `line_wrapper`) without a [`WindowTextSystem`].
     pub(crate) fn platform_text_system_for_tests(&self) -> Arc<dyn PlatformTextSystem> {
         self.platform_text_system.clone()
+    }
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::{
+        Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, RenderGlyphParams, TextSystem,
+    };
+    use crate::{
+        Bounds, DevicePixels, NoopTextSystem, Pixels, PlatformTextSystem, Result, Size,
+        TextRenderingMode, px, size,
+    };
+    use std::{borrow::Cow, sync::Arc};
+
+    fn request() -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: px(14.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        }
+    }
+
+    #[test]
+    fn glyph_raster_rejects_invalid_sizes_and_scales() {
+        let system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let mut params = request();
+
+        for (font_size, scale_factor) in [
+            (-1.0, 1.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (14.0, 0.0),
+            (14.0, -1.0),
+            (14.0, f32::NAN),
+            (14.0, f32::INFINITY),
+            (f32::MAX, 2.0),
+            (0.0, 0.0),
+        ] {
+            params.font_size = px(font_size);
+            params.scale_factor = scale_factor;
+            assert!(system.raster_bounds(&params).is_err(), "{params:?}");
+            assert!(system.rasterize_glyph(&params).is_err(), "{params:?}");
+        }
+    }
+
+    #[test]
+    fn glyph_raster_checks_backend_dimensions_and_bytes() {
+        let mut params = request();
+        let dimensions = |w, h| size(DevicePixels(w), DevicePixels(h));
+        let system = |bound_size, bitmap_size, byte_count| {
+            TextSystem::new(Arc::new(FixedRaster(bound_size, bitmap_size, byte_count)))
+        };
+        let bounds = dimensions(2, 3);
+        let padded = dimensions(3, 3);
+        let valid = system(bounds, padded, 9);
+        assert_eq!(valid.raster_bounds(&params).unwrap().size, bounds);
+        assert_eq!(
+            valid.rasterize_glyph(&params).unwrap(),
+            (padded, vec![0; 9])
+        );
+        for (bitmap_size, byte_count) in [
+            (padded, 8),
+            (padded, 10),
+            (dimensions(-1, 2), 0),
+            (dimensions(i32::MAX, i32::MAX), 0),
+            (dimensions(0, 3), 0),
+        ] {
+            assert!(
+                system(bounds, bitmap_size, byte_count)
+                    .rasterize_glyph(&params)
+                    .is_err()
+            );
+        }
+        for invalid in [dimensions(-1, 2), dimensions(i32::MAX, i32::MAX)] {
+            assert!(system(invalid, padded, 9).raster_bounds(&params).is_err());
+        }
+
+        for (is_emoji, subpixel_rendering) in [(true, false), (false, true)] {
+            params.is_emoji = is_emoji;
+            params.subpixel_rendering = subpixel_rendering;
+            assert!(valid.rasterize_glyph(&params).is_err());
+            assert_eq!(
+                system(bounds, padded, 36)
+                    .rasterize_glyph(&params)
+                    .unwrap()
+                    .1
+                    .len(),
+                36
+            );
+        }
+        // An empty bound never requires the platform to rasterize, even if only one axis is zero.
+        let empty = system(dimensions(0, 3), padded, 9);
+        assert_eq!(
+            empty.rasterize_glyph(&params).unwrap(),
+            (Default::default(), Vec::<u8>::new())
+        );
+        params.font_size = px(0.0);
+        assert_eq!(valid.raster_bounds(&params).unwrap(), Bounds::default());
+        assert_eq!(
+            valid.rasterize_glyph(&params).unwrap(),
+            (Default::default(), Vec::<u8>::new())
+        );
+    }
+
+    struct FixedRaster(Size<DevicePixels>, Size<DevicePixels>, usize);
+
+    impl PlatformTextSystem for FixedRaster {
+        fn glyph_raster_bounds(&self, _: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            Ok(Bounds {
+                size: self.0,
+                ..Default::default()
+            })
+        }
+
+        fn rasterize_glyph(
+            &self,
+            _: &RenderGlyphParams,
+            _: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            Ok((self.1, vec![0; self.2]))
+        }
+
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            unreachable!()
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            unreachable!()
+        }
+        fn font_id(&self, _: &Font) -> Result<FontId> {
+            unreachable!()
+        }
+        fn font_metrics(&self, _: FontId) -> FontMetrics {
+            unreachable!()
+        }
+        fn typographic_bounds(&self, _: FontId, _: GlyphId) -> Result<Bounds<f32>> {
+            unreachable!()
+        }
+        fn advance(&self, _: FontId, _: GlyphId) -> Result<Size<f32>> {
+            unreachable!()
+        }
+        fn glyph_for_char(&self, _: FontId, _: char) -> Option<GlyphId> {
+            unreachable!()
+        }
+        fn layout_line(&self, _: &str, _: Pixels, _: &[FontRun]) -> LineLayout {
+            unreachable!()
+        }
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            unreachable!()
+        }
     }
 }
 
@@ -1071,6 +1241,75 @@ pub struct RenderGlyphParams {
     pub is_emoji: bool,
     pub subpixel_rendering: bool,
     pub dilation: u8,
+}
+
+// A single desktop glyph cannot occupy more than a 16K atlas page. Check the
+// request before passing its scale to rasterizers that allocate internally, and
+// check the actual dimensions separately (glyphs need not be one em square).
+const MAX_GLYPH_RASTER_DIMENSION: i32 = 16_384;
+
+impl RenderGlyphParams {
+    /// Checks the raster request and returns its font size in device pixels.
+    /// A zero font size is an empty raster, not a request to the font backend.
+    #[doc(hidden)]
+    pub fn raster_pixel_size(&self) -> Result<f32> {
+        let font_size = self.font_size.as_f32();
+        let scale = self.scale_factor;
+        ensure!(
+            font_size.is_finite() && font_size >= 0.0,
+            "invalid raster font size {font_size}"
+        );
+        ensure!(
+            scale.is_finite() && scale > 0.0,
+            "invalid raster scale factor {scale}"
+        );
+        if font_size == 0.0 {
+            return Ok(0.0);
+        }
+        let pixel_size = font_size * scale;
+        ensure!(
+            pixel_size > 0.0 && pixel_size <= MAX_GLYPH_RASTER_DIMENSION as f32,
+            "invalid raster pixel size {pixel_size}"
+        );
+        ensure!(
+            (self.subpixel_variant.x as f32 / scale).is_finite()
+                && (self.subpixel_variant.y as f32 / scale).is_finite(),
+            "invalid raster subpixel offset"
+        );
+        Ok(pixel_size)
+    }
+
+    /// Returns the storage size required by this request's atlas pixel format.
+    #[doc(hidden)]
+    pub fn raster_buffer_len(&self, size: Size<DevicePixels>) -> Result<usize> {
+        glyph_raster_buffer_len(
+            size,
+            if self.is_emoji || self.subpixel_rendering {
+                4
+            } else {
+                1
+            },
+        )
+    }
+}
+
+/// Checks raster dimensions before allocating or consuming a packed glyph buffer.
+#[doc(hidden)]
+pub fn glyph_raster_buffer_len(size: Size<DevicePixels>, bytes_per_pixel: usize) -> Result<usize> {
+    let Size {
+        width: DevicePixels(width),
+        height: DevicePixels(height),
+    } = size;
+    ensure!(
+        (0..=MAX_GLYPH_RASTER_DIMENSION).contains(&width)
+            && (0..=MAX_GLYPH_RASTER_DIMENSION).contains(&height),
+        "invalid glyph raster dimensions {width}x{height}"
+    );
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .context("glyph raster byte size overflow")
 }
 
 impl Eq for RenderGlyphParams {}

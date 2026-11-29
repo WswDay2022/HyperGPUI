@@ -4,7 +4,7 @@ use std::{
     mem::ManuallyDrop,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use collections::HashMap;
 use hgpui::{ResultExt, maybe};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
@@ -667,13 +667,27 @@ impl DirectWriteState {
         }
     }
 
+    fn raster_font_and_glyph(&self, params: &RenderGlyphParams) -> Result<(&FontInfo, u16)> {
+        let font = self
+            .fonts
+            .get(params.font_id.0)
+            .context("invalid raster font ID")?;
+        let glyph_id = params.glyph_id.0;
+        let glyph_count = unsafe { font.font_face.GetGlyphCount() };
+        ensure!(
+            glyph_id < u32::from(glyph_count),
+            "glyph ID {glyph_id} is outside the selected face's {glyph_count} glyphs"
+        );
+        Ok((font, glyph_id as u16))
+    }
+
     fn create_glyph_run_analysis(
-        &self,
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
+        font: &FontInfo,
+        glyph_id: u16,
     ) -> Result<IDWriteGlyphRunAnalysis> {
-        let font = &self.fonts[params.font_id.0];
-        let glyph_id = [params.glyph_id.0 as u16];
+        let glyph_id = [glyph_id];
         let advance = [0.0];
         let offset = [DWRITE_GLYPH_OFFSET::default()];
         let glyph_run = DWRITE_GLYPH_RUN {
@@ -748,7 +762,11 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Bounds<DevicePixels>> {
-        let glyph_analysis = self.create_glyph_run_analysis(components, params)?;
+        if params.raster_pixel_size()? == 0.0 {
+            return Ok(Bounds::default());
+        }
+        let (font, glyph_id) = self.raster_font_and_glyph(params)?;
+        let glyph_analysis = Self::create_glyph_run_analysis(components, params, font, glyph_id)?;
 
         let texture_type = if params.subpixel_rendering {
             DWRITE_TEXTURE_CLEARTYPE_3x1
@@ -758,20 +776,30 @@ impl DirectWriteState {
 
         let bounds = unsafe { glyph_analysis.GetAlphaTextureBounds(texture_type)? };
 
-        if bounds.right < bounds.left {
-            Ok(Bounds {
-                origin: point(0.into(), 0.into()),
-                size: size(0.into(), 0.into()),
-            })
-        } else {
-            Ok(Bounds {
-                origin: point(bounds.left.into(), bounds.top.into()),
-                size: size(
-                    (bounds.right - bounds.left).into(),
-                    (bounds.bottom - bounds.top).into(),
-                ),
-            })
+        let bounds = Self::raster_bounds_from_rect(bounds)?;
+        params.raster_buffer_len(bounds.size)?;
+        Ok(bounds)
+    }
+
+    fn raster_bounds_from_rect(rect: RECT) -> Result<Bounds<DevicePixels>> {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return Ok(Bounds::default());
         }
+        Ok(Bounds {
+            origin: point(DevicePixels(rect.left), DevicePixels(rect.top)),
+            size: size(
+                DevicePixels(
+                    rect.right
+                        .checked_sub(rect.left)
+                        .context("glyph raster width overflow")?,
+                ),
+                DevicePixels(
+                    rect.bottom
+                        .checked_sub(rect.top)
+                        .context("glyph raster height overflow")?,
+                ),
+            ),
+        })
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
@@ -793,46 +821,68 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
-            anyhow::bail!("glyph bounds are empty");
+        if params.raster_pixel_size()? == 0.0 {
+            return Ok((Size::default(), Vec::new()));
+        }
+        let (font, glyph_id) = self.raster_font_and_glyph(params)?;
+        let bitmap_len = params.raster_buffer_len(glyph_bounds.size)?;
+        if bitmap_len == 0 {
+            return Ok((Size::default(), Vec::new()));
         }
 
         let bitmap_data = if params.is_emoji {
-            if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
+            if let Ok(color) =
+                self.rasterize_color(components, params, glyph_bounds, font, glyph_id, bitmap_len)
+            {
                 color
             } else {
-                let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
+                let monochrome =
+                    Self::rasterize_monochrome(components, params, glyph_bounds, font, glyph_id)?;
                 monochrome
                     .into_iter()
                     .flat_map(|pixel| [0, 0, 0, pixel])
                     .collect::<Vec<_>>()
             }
         } else {
-            self.rasterize_monochrome(components, params, glyph_bounds)?
+            Self::rasterize_monochrome(components, params, glyph_bounds, font, glyph_id)?
         };
-
+        ensure!(
+            bitmap_data.len() == bitmap_len,
+            "DirectWrite glyph buffer does not match the requested raster format"
+        );
         Ok((glyph_bounds.size, bitmap_data))
     }
 
     fn rasterize_monochrome(
-        &self,
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
+        font: &FontInfo,
+        glyph_id: u16,
     ) -> Result<Vec<u8>> {
-        let glyph_analysis = self.create_glyph_run_analysis(components, params)?;
+        let rect = RECT {
+            left: glyph_bounds.origin.x.0,
+            top: glyph_bounds.origin.y.0,
+            right: glyph_bounds
+                .origin
+                .x
+                .0
+                .checked_add(glyph_bounds.size.width.0)
+                .context("glyph raster right edge overflow")?,
+            bottom: glyph_bounds
+                .origin
+                .y
+                .0
+                .checked_add(glyph_bounds.size.height.0)
+                .context("glyph raster bottom edge overflow")?,
+        };
+        let glyph_analysis = Self::create_glyph_run_analysis(components, params, font, glyph_id)?;
         if !params.subpixel_rendering {
-            let mut bitmap_data =
-                vec![0u8; glyph_bounds.size.width.0 as usize * glyph_bounds.size.height.0 as usize];
+            let mut bitmap_data = vec![0u8; glyph_raster_buffer_len(glyph_bounds.size, 1)?];
             unsafe {
                 glyph_analysis.CreateAlphaTexture(
                     DWRITE_TEXTURE_ALIASED_1x1,
-                    &RECT {
-                        left: glyph_bounds.origin.x.0,
-                        top: glyph_bounds.origin.y.0,
-                        right: glyph_bounds.size.width.0 + glyph_bounds.origin.x.0,
-                        bottom: glyph_bounds.size.height.0 + glyph_bounds.origin.y.0,
-                    },
+                    &rect,
                     &mut bitmap_data,
                 )?;
             }
@@ -840,21 +890,13 @@ impl DirectWriteState {
             return Ok(bitmap_data);
         }
 
-        let width = glyph_bounds.size.width.0 as usize;
-        let height = glyph_bounds.size.height.0 as usize;
-        let pixel_count = width * height;
-
-        let mut bitmap_data = vec![0u8; pixel_count * 4];
+        let mut bitmap_data = vec![0u8; glyph_raster_buffer_len(glyph_bounds.size, 4)?];
+        let pixel_count = bitmap_data.len() / 4;
 
         unsafe {
             glyph_analysis.CreateAlphaTexture(
                 DWRITE_TEXTURE_CLEARTYPE_3x1,
-                &RECT {
-                    left: glyph_bounds.origin.x.0,
-                    top: glyph_bounds.origin.y.0,
-                    right: glyph_bounds.size.width.0 + glyph_bounds.origin.x.0,
-                    bottom: glyph_bounds.size.height.0 + glyph_bounds.origin.y.0,
-                },
+                &rect,
                 &mut bitmap_data[..pixel_count * 3],
             )?;
         }
@@ -884,6 +926,9 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
+        font: &FontInfo,
+        glyph_id: u16,
+        bitmap_len: usize,
     ) -> Result<Vec<u8>> {
         // INVARIANT: the code below drives the *shared* D3D11 immediate context
         // (`Map`/`Unmap`/`Draw`/`CopyResource`), which `DirectXRenderer` and `DirectXAtlas` also
@@ -905,11 +950,10 @@ impl DirectWriteState {
             dy: 0.0,
         };
 
-        let font = &self.fonts[params.font_id.0];
-        let glyph_id = [params.glyph_id.0 as u16];
+        let glyph_id = [glyph_id];
         let advance = [glyph_bounds.size.width.0 as f32];
         let offset = [DWRITE_GLYPH_OFFSET {
-            advanceOffset: -glyph_bounds.origin.x.0 as f32 / params.scale_factor,
+            advanceOffset: -(glyph_bounds.origin.x.0 as f32) / params.scale_factor,
             ascenderOffset: glyph_bounds.origin.y.0 as f32 / params.scale_factor,
         }];
         let glyph_run = DWRITE_GLYPH_RUN {
@@ -959,13 +1003,11 @@ impl DirectWriteState {
                 let color_bounds =
                     unsafe { color_analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) }?;
 
-                let color_size = size(
-                    color_bounds.right - color_bounds.left,
-                    color_bounds.bottom - color_bounds.top,
-                );
-                if color_size.width > 0 && color_size.height > 0 {
+                let layer_bounds = Self::raster_bounds_from_rect(color_bounds)?;
+                let layer_len = glyph_raster_buffer_len(layer_bounds.size, 1)?;
+                if layer_len > 0 {
                     alpha_data.clear();
-                    alpha_data.resize((color_size.width * color_size.height) as usize, 0);
+                    alpha_data.resize(layer_len, 0);
                     unsafe {
                         color_analysis.CreateAlphaTexture(
                             DWRITE_TEXTURE_ALIASED_1x1,
@@ -978,7 +1020,10 @@ impl DirectWriteState {
                         let run_color = color_run.Base.runColor;
                         Rgba::new(run_color.r, run_color.g, run_color.b, run_color.a)
                     };
-                    let bounds = bounds(point(color_bounds.left, color_bounds.top), color_size);
+                    let bounds = bounds(
+                        layer_bounds.origin.map(|value| value.0),
+                        layer_bounds.size.map(|value| value.0),
+                    );
                     glyph_layers.push(GlyphLayerTexture::new(
                         &self.gpu_state,
                         run_color,
@@ -1148,6 +1193,7 @@ impl DirectWriteState {
 
         unsafe { device_context.CopyResource(&staging_texture, &render_target_texture) };
 
+        let mut rasterized = vec![0u8; bitmap_len];
         let mapped_data = {
             let mut mapped_data = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
@@ -1161,18 +1207,13 @@ impl DirectWriteState {
             }?;
             mapped_data
         };
-        let mut rasterized =
-            vec![0u8; (bitmap_size.width.0 as u32 * bitmap_size.height.0 as u32 * 4) as usize];
-
+        let row_len = bitmap_size.width.0 as usize * 4;
         for y in 0..bitmap_size.height.0 as usize {
-            let width = bitmap_size.width.0 as usize;
             unsafe {
                 std::ptr::copy_nonoverlapping::<u8>(
                     (mapped_data.pData as *const u8).byte_add(mapped_data.RowPitch as usize * y),
-                    rasterized
-                        .as_mut_ptr()
-                        .byte_add(width * y * std::mem::size_of::<u32>()),
-                    width * std::mem::size_of::<u32>(),
+                    rasterized.as_mut_ptr().byte_add(row_len * y),
+                    row_len,
                 )
             };
         }
@@ -1930,7 +1971,73 @@ const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
 #[cfg(test)]
 mod tests {
-    use crate::direct_write::ClusterAnalyzer;
+    use crate::{
+        DirectXDevices,
+        direct_write::{ClusterAnalyzer, DirectWriteTextSystem},
+    };
+    use anyhow::{Context as _, Result};
+    use hgpui::{DevicePixels, GlyphId, PlatformTextSystem, RenderGlyphParams, font, px, size};
+    use std::borrow::Cow;
+
+    #[test]
+    fn glyph_raster_validates_direct_write_requests() -> Result<()> {
+        let system = DirectWriteTextSystem::new(&DirectXDevices::new()?)?;
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+        ))])?;
+        let font_id = system.font_id(&font("IBM Plex Sans"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'A').context("missing A")?;
+        let mut params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(24.0),
+            scale_factor: 1.0,
+            subpixel_variant: Default::default(),
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = system.glyph_raster_bounds(&params)?;
+        let (bitmap_size, bytes) = system.rasterize_glyph(&params, bounds)?;
+        assert_eq!(bitmap_size, bounds.size);
+        assert!(bytes.iter().any(|&byte| byte != 0));
+        assert_eq!(
+            bytes.len(),
+            (bitmap_size.width.0 * bitmap_size.height.0) as usize
+        );
+
+        for invalid in [glyph_id.0 + 0x1_0000, u16::MAX.into()] {
+            params.glyph_id = GlyphId(invalid);
+            assert!(system.glyph_raster_bounds(&params).is_err(), "ID {invalid}");
+            assert!(
+                system.rasterize_glyph(&params, bounds).is_err(),
+                "ID {invalid}"
+            );
+        }
+
+        params.glyph_id = glyph_id;
+        let mut invalid_bounds = bounds;
+        invalid_bounds.size = size(DevicePixels(i32::MAX), DevicePixels(i32::MAX));
+        assert!(system.rasterize_glyph(&params, invalid_bounds).is_err());
+        params.font_size = px(0.0);
+        assert_eq!(system.glyph_raster_bounds(&params)?, Default::default());
+        assert_eq!(
+            system.rasterize_glyph(&params, bounds)?,
+            (Default::default(), Vec::new())
+        );
+
+        params.font_size = px(24.0);
+        params.glyph_id = system
+            .glyph_for_char(font_id, ' ')
+            .context("missing space")?;
+        let empty = system.glyph_raster_bounds(&params)?;
+        assert_eq!(empty, Default::default());
+        assert_eq!(
+            system.rasterize_glyph(&params, empty)?,
+            (Default::default(), Vec::new())
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_cluster_map() {

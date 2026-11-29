@@ -353,11 +353,8 @@ impl CosmicTextSystemState {
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let image = self.render_glyph_image(params)?;
-        Ok(Bounds {
-            origin: point(image.placement.left.into(), (-image.placement.top).into()),
-            size: size(image.placement.width.into(), image.placement.height.into()),
-        })
+        let (bounds, _) = self.render_glyph_image(params, params.raster_pixel_size()?)?;
+        Ok(bounds)
     }
 
     #[profiling::function]
@@ -366,39 +363,63 @@ impl CosmicTextSystemState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
-            anyhow::bail!("glyph bounds are empty");
+        let pixel_size = params.raster_pixel_size()?;
+        if pixel_size == 0.0 {
+            return Ok((Size::default(), Vec::new()));
         }
-
-        let mut image = self.render_glyph_image(params)?;
-        let bitmap_size = glyph_bounds.size;
-        match image.content {
+        params.raster_buffer_len(glyph_bounds.size)?;
+        let (actual_bounds, mut image) = self.render_glyph_image(params, pixel_size)?;
+        let bitmap_size = actual_bounds.size;
+        anyhow::ensure!(
+            bitmap_size == glyph_bounds.size,
+            "Swash glyph dimensions differ from its raster bounds"
+        );
+        let bytes = match image.content {
             swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
                 // Convert from RGBA to BGRA.
                 for pixel in image.data.chunks_exact_mut(4) {
                     pixel.swap(0, 2);
                 }
-                Ok((bitmap_size, image.data))
+                image.data
             }
-            swash::scale::image::Content::Mask => {
-                if params.subpixel_rendering {
-                    // We must always return RGBA data when subpixel rendering is requested.
-                    let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
-                    Ok((bitmap_size, expanded))
-                } else {
-                    Ok((bitmap_size, image.data))
-                }
+            swash::scale::image::Content::Mask if params.subpixel_rendering => {
+                // Swash may return a bitmap mask even when subpixel rendering is requested.
+                image.data.iter().flat_map(|&a| [a, a, a, a]).collect()
             }
-        }
+            swash::scale::image::Content::Mask => image.data,
+        };
+        anyhow::ensure!(
+            bytes.len() == params.raster_buffer_len(bitmap_size)?,
+            "Swash glyph buffer does not match the requested raster format"
+        );
+        Ok((bitmap_size, bytes))
     }
 
     fn render_glyph_image(
         &mut self,
         params: &RenderGlyphParams,
-    ) -> Result<swash::scale::image::Image> {
-        let loaded_font = &self.loaded_fonts[params.font_id.0];
+        pixel_size: f32,
+    ) -> Result<(Bounds<DevicePixels>, swash::scale::image::Image)> {
+        use swash::scale::image::{Content, Image};
+
+        if pixel_size == 0.0 {
+            return Ok((Bounds::default(), Image::new()));
+        }
+        let loaded_font = self
+            .loaded_fonts
+            .get(params.font_id.0)
+            .context("invalid raster font ID")?;
         let font_ref = loaded_font.font.as_swash();
-        let pixel_size = f32::from(params.font_size);
+        let glyph_id: u16 = params
+            .glyph_id
+            .0
+            .try_into()
+            .context("invalid raster glyph ID")?;
+        let glyph_count = font_ref.glyph_metrics(&[]).glyph_count();
+        anyhow::ensure!(
+            glyph_id < glyph_count,
+            "glyph ID {glyph_id} is outside the selected face's {glyph_count} glyphs"
+        );
 
         let subpixel_offset = Vector::new(
             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
@@ -408,7 +429,7 @@ impl CosmicTextSystemState {
         let mut scaler = self
             .swash_scale_context
             .builder(font_ref)
-            .size(pixel_size * params.scale_factor)
+            .size(pixel_size)
             .hint(true)
             .build();
 
@@ -432,10 +453,51 @@ impl CosmicTextSystemState {
             renderer.format(Format::Alpha).offset(subpixel_offset);
         }
 
-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
-        renderer
+        let image = renderer
             .render(&mut scaler, glyph_id)
-            .with_context(|| format!("unable to render glyph via swash for {params:?}"))
+            .with_context(|| format!("unable to render glyph via swash for {params:?}"))?;
+        let placement = image.placement;
+        let bitmap_size = size(
+            DevicePixels(
+                placement
+                    .width
+                    .try_into()
+                    .context("glyph raster width overflow")?,
+            ),
+            DevicePixels(
+                placement
+                    .height
+                    .try_into()
+                    .context("glyph raster height overflow")?,
+            ),
+        );
+        let bytes_per_pixel = match image.content {
+            Content::Mask => 1,
+            Content::Color | Content::SubpixelMask => 4,
+        };
+        let expected_len = hgpui::glyph_raster_buffer_len(bitmap_size, bytes_per_pixel)?;
+        anyhow::ensure!(
+            image.data.len() == expected_len,
+            "invalid Swash glyph buffer length"
+        );
+        if expected_len == 0 {
+            return Ok((Bounds::default(), image));
+        }
+        Ok((
+            Bounds {
+                origin: point(
+                    DevicePixels(placement.left),
+                    DevicePixels(
+                        placement
+                            .top
+                            .checked_neg()
+                            .context("glyph raster y origin overflow")?,
+                    ),
+                ),
+                size: bitmap_size,
+            },
+            image,
+        ))
     }
 
     /// This is used when cosmic_text has chosen a fallback font instead of using the requested
@@ -1070,6 +1132,55 @@ mod tests {
         let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
         Ok(text_system)
+    }
+
+    #[test]
+    fn glyph_raster_validates_cosmic_requests() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&hgpui::font("IBM Plex Sans"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'A').context("missing A")?;
+        let mut params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: hgpui::px(24.0),
+            scale_factor: 1.0,
+            subpixel_variant: Default::default(),
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = system.glyph_raster_bounds(&params)?;
+        let (bitmap_size, bytes) = system.rasterize_glyph(&params, bounds)?;
+        assert_eq!(bitmap_size, bounds.size);
+        assert!(bytes.iter().any(|&byte| byte != 0));
+        assert_eq!(
+            bytes.len(),
+            (bitmap_size.width.0 * bitmap_size.height.0) as usize
+        );
+
+        let mut wrong_bounds = bounds;
+        wrong_bounds.size.width.0 += 1;
+        assert!(system.rasterize_glyph(&params, wrong_bounds).is_err());
+        params.font_size = hgpui::px(0.0);
+        assert_eq!(system.glyph_raster_bounds(&params)?, Default::default());
+        assert_eq!(
+            system.rasterize_glyph(&params, bounds)?,
+            (Default::default(), Vec::new())
+        );
+
+        params.font_size = hgpui::px(24.0);
+        params.glyph_id = system
+            .glyph_for_char(font_id, ' ')
+            .context("missing space")?;
+        let empty = system.glyph_raster_bounds(&params)?;
+        assert_eq!(empty, Default::default());
+        assert_eq!(
+            system.rasterize_glyph(&params, empty)?,
+            (Default::default(), Vec::new())
+        );
+        params.glyph_id = GlyphId(glyph_id.0 + 0x1_0000);
+        assert!(system.glyph_raster_bounds(&params).is_err());
+        Ok(())
     }
 
     #[test]

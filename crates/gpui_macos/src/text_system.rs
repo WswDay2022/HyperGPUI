@@ -1,4 +1,4 @@
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow, ensure};
 use cocoa::appkit::CGFloat;
 use collections::{HashMap, HashSet};
 use core_foundation::{
@@ -419,19 +419,45 @@ impl MacTextSystemState {
             })
     }
 
+    fn raster_font_and_glyph(&self, params: &RenderGlyphParams) -> Result<(&FontKitFont, CGGlyph)> {
+        let font = self
+            .fonts
+            .get(params.font_id.0)
+            .context("invalid raster font ID")?;
+        let glyph_id = CGGlyph::try_from(params.glyph_id.0).context("invalid raster glyph ID")?;
+        let glyph_count = font.glyph_count();
+        ensure!(
+            u32::from(glyph_id) < glyph_count,
+            "glyph ID {glyph_id} is outside the selected face's {glyph_count} glyphs"
+        );
+        Ok((font, glyph_id))
+    }
+
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let font = &self.fonts[params.font_id.0];
+        if params.raster_pixel_size()? == 0.0 {
+            return Ok(Bounds::default());
+        }
+        let (font, glyph_id) = self.raster_font_and_glyph(params)?;
         let scale = Transform2F::from_scale(params.scale_factor);
-        let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
-            params.glyph_id.0,
+        let bounds = bounds_from_rect_i(font.raster_bounds(
+            glyph_id.into(),
             params.font_size.into(),
             scale,
             HintingOptions::None,
             font_kit::canvas::RasterizationOptions::GrayscaleAa,
-        )?);
+        )?)?;
+        if params.raster_buffer_len(bounds.size)? == 0 {
+            return Ok(Bounds::default());
+        }
 
-        // Expand the bounds by 1 pixel on each side to give CG room for anti-aliasing.
-        Ok(bounds.dilate(DevicePixels(1)))
+        // Expand the already size-checked bounds by 1 pixel on each side for anti-aliasing.
+        ensure!(
+            bounds.origin.x.0 > i32::MIN && bounds.origin.y.0 > i32::MIN,
+            "glyph raster origin overflow"
+        );
+        let bounds = bounds.dilate(DevicePixels(1));
+        params.raster_buffer_len(bounds.size)?;
+        Ok(bounds)
     }
 
     fn rasterize_glyph(
@@ -439,95 +465,95 @@ impl MacTextSystemState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
-            anyhow::bail!("glyph bounds are empty");
-        } else {
-            // Add an extra pixel when the subpixel variant isn't zero to make room for anti-aliasing.
-            let mut bitmap_size = glyph_bounds.size;
-            if params.subpixel_variant.x > 0 {
-                bitmap_size.width += DevicePixels(1);
-            }
-            if params.subpixel_variant.y > 0 {
-                bitmap_size.height += DevicePixels(1);
-            }
-            let bitmap_size = bitmap_size;
-
-            let mut bytes;
-            let cx;
-            if params.is_emoji {
-                bytes = vec![0; bitmap_size.width.0 as usize * 4 * bitmap_size.height.0 as usize];
-                cx = CGContext::create_bitmap_context(
-                    Some(bytes.as_mut_ptr() as *mut _),
-                    bitmap_size.width.0 as usize,
-                    bitmap_size.height.0 as usize,
-                    8,
-                    bitmap_size.width.0 as usize * 4,
-                    &CGColorSpace::create_device_rgb(),
-                    kCGImageAlphaPremultipliedLast,
-                );
-            } else {
-                bytes = vec![0; bitmap_size.width.0 as usize * bitmap_size.height.0 as usize];
-                cx = CGContext::create_bitmap_context(
-                    Some(bytes.as_mut_ptr() as *mut _),
-                    bitmap_size.width.0 as usize,
-                    bitmap_size.height.0 as usize,
-                    8,
-                    bitmap_size.width.0 as usize,
-                    &CGColorSpace::create_device_gray(),
-                    kCGImageAlphaOnly,
-                );
-            }
-
-            // Move the origin to bottom left and account for scaling, this
-            // makes drawing text consistent with the font-kit's raster_bounds.
-            cx.translate(
-                -glyph_bounds.origin.x.0 as CGFloat,
-                (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
-            );
-            cx.scale(
-                params.scale_factor as CGFloat,
-                params.scale_factor as CGFloat,
-            );
-
-            let subpixel_shift = params
-                .subpixel_variant
-                .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
-            cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
-            cx.set_allows_antialiasing(true);
-            cx.set_should_antialias(true);
-            cx.set_allows_font_subpixel_positioning(true);
-            cx.set_should_subpixel_position_fonts(true);
-            cx.set_allows_font_subpixel_quantization(false);
-            cx.set_should_subpixel_quantize_fonts(false);
-
-            if params.dilation > 0 {
-                let luminance = params.dilation as f64 * 0.25;
-                cx.set_should_smooth_fonts(true);
-                cx.set_gray_fill_color(luminance, 1.0);
-            } else {
-                cx.set_gray_fill_color(0.0, 1.0);
-            }
-            self.fonts[params.font_id.0]
-                .native_font()
-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
-                .draw_glyphs(
-                    &[params.glyph_id.0 as CGGlyph],
-                    &[CGPoint::new(
-                        (subpixel_shift.x / params.scale_factor) as CGFloat,
-                        (subpixel_shift.y / params.scale_factor) as CGFloat,
-                    )],
-                    cx,
-                );
-
-            if params.is_emoji {
-                // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
-                for pixel in bytes.chunks_exact_mut(4) {
-                    swap_rgba_pa_to_bgra(pixel);
-                }
-            }
-
-            Ok((bitmap_size, bytes))
+        if params.raster_pixel_size()? == 0.0 {
+            return Ok((Size::default(), Vec::new()));
         }
+        let (font, glyph_id) = self.raster_font_and_glyph(params)?;
+        if params.raster_buffer_len(glyph_bounds.size)? == 0 {
+            return Ok((Size::default(), Vec::new()));
+        }
+        ensure!(
+            !params.subpixel_rendering || params.is_emoji,
+            "CoreText does not support LCD glyph rasters"
+        );
+
+        // Add an extra pixel when the subpixel variant isn't zero to make room for anti-aliasing.
+        let bitmap_size = size(
+            glyph_bounds.size.width + DevicePixels(i32::from(params.subpixel_variant.x > 0)),
+            glyph_bounds.size.height + DevicePixels(i32::from(params.subpixel_variant.y > 0)),
+        );
+        let mut bytes = vec![0; params.raster_buffer_len(bitmap_size)?];
+        let cx;
+        if params.is_emoji {
+            cx = CGContext::create_bitmap_context(
+                Some(bytes.as_mut_ptr() as *mut _),
+                bitmap_size.width.0 as usize,
+                bitmap_size.height.0 as usize,
+                8,
+                bitmap_size.width.0 as usize * 4,
+                &CGColorSpace::create_device_rgb(),
+                kCGImageAlphaPremultipliedLast,
+            );
+        } else {
+            cx = CGContext::create_bitmap_context(
+                Some(bytes.as_mut_ptr() as *mut _),
+                bitmap_size.width.0 as usize,
+                bitmap_size.height.0 as usize,
+                8,
+                bitmap_size.width.0 as usize,
+                &CGColorSpace::create_device_gray(),
+                kCGImageAlphaOnly,
+            );
+        }
+
+        // Move the origin to bottom left and account for scaling, this
+        // makes drawing text consistent with the font-kit's raster_bounds.
+        cx.translate(
+            -(glyph_bounds.origin.x.0 as CGFloat),
+            glyph_bounds.origin.y.0 as CGFloat + glyph_bounds.size.height.0 as CGFloat,
+        );
+        cx.scale(
+            params.scale_factor as CGFloat,
+            params.scale_factor as CGFloat,
+        );
+
+        let subpixel_shift = params
+            .subpixel_variant
+            .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+        cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
+        cx.set_allows_antialiasing(true);
+        cx.set_should_antialias(true);
+        cx.set_allows_font_subpixel_positioning(true);
+        cx.set_should_subpixel_position_fonts(true);
+        cx.set_allows_font_subpixel_quantization(false);
+        cx.set_should_subpixel_quantize_fonts(false);
+
+        if params.dilation > 0 {
+            let luminance = params.dilation as f64 * 0.25;
+            cx.set_should_smooth_fonts(true);
+            cx.set_gray_fill_color(luminance, 1.0);
+        } else {
+            cx.set_gray_fill_color(0.0, 1.0);
+        }
+        font.native_font()
+            .clone_with_font_size(f32::from(params.font_size) as CGFloat)
+            .draw_glyphs(
+                &[glyph_id],
+                &[CGPoint::new(
+                    (subpixel_shift.x / params.scale_factor) as CGFloat,
+                    (subpixel_shift.y / params.scale_factor) as CGFloat,
+                )],
+                cx,
+            );
+
+        if params.is_emoji {
+            // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
+            for pixel in bytes.chunks_exact_mut(4) {
+                swap_rgba_pa_to_bgra(pixel);
+            }
+        }
+
+        Ok((bitmap_size, bytes))
     }
 
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
@@ -687,11 +713,22 @@ fn bounds_from_rect(rect: RectF) -> Bounds<f32> {
     }
 }
 
-fn bounds_from_rect_i(rect: RectI) -> Bounds<DevicePixels> {
-    Bounds {
+fn bounds_from_rect_i(rect: RectI) -> Result<Bounds<DevicePixels>> {
+    Ok(Bounds {
         origin: point(DevicePixels(rect.origin_x()), DevicePixels(rect.origin_y())),
-        size: size(DevicePixels(rect.width()), DevicePixels(rect.height())),
-    }
+        size: size(
+            DevicePixels(
+                rect.max_x()
+                    .checked_sub(rect.origin_x())
+                    .context("glyph raster width overflow")?,
+            ),
+            DevicePixels(
+                rect.max_y()
+                    .checked_sub(rect.origin_y())
+                    .context("glyph raster height overflow")?,
+            ),
+        ),
+    })
 }
 
 // impl From<Vector2I> for Size<DevicePixels> {
@@ -775,7 +812,44 @@ mod lenient_font_attributes {
 #[cfg(test)]
 mod tests {
     use crate::MacTextSystem;
-    use hgpui::{FontRun, GlyphId, PlatformTextSystem, font, px};
+    use hgpui::{FontRun, GlyphId, PlatformTextSystem, RenderGlyphParams, Result, font, point, px};
+
+    #[test]
+    fn glyph_raster_preserves_core_text_padding_and_empty_glyphs() -> Result<()> {
+        let system = MacTextSystem::new();
+        let font_id = system.font_id(&font("Helvetica"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'A').unwrap();
+        let mut params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(24.0),
+            subpixel_variant: point(1, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = system.glyph_raster_bounds(&params)?;
+        let (bitmap_size, bytes) = system.rasterize_glyph(&params, bounds)?;
+        assert_eq!(bitmap_size.width.0, bounds.size.width.0 + 1);
+        assert_eq!(bitmap_size.height, bounds.size.height);
+        assert_eq!(
+            bytes.len(),
+            (bitmap_size.width.0 * bitmap_size.height.0) as usize
+        );
+        assert!(bytes.iter().any(|&byte| byte != 0));
+
+        params.glyph_id = GlyphId(glyph_id.0 + 0x1_0000);
+        assert!(system.rasterize_glyph(&params, bounds).is_err());
+        params.glyph_id = system.glyph_for_char(font_id, ' ').unwrap();
+        let empty = system.glyph_raster_bounds(&params)?;
+        assert_eq!(empty, Default::default());
+        assert_eq!(
+            system.rasterize_glyph(&params, empty)?,
+            (Default::default(), Vec::<u8>::new())
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_layout_line_bom_char() {
