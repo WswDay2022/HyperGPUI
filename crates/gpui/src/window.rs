@@ -4992,6 +4992,17 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
+        self.paint_emoji_with_opacity(origin, font_id, glyph_id, font_size, 1.0)
+    }
+
+    pub(crate) fn paint_emoji_with_opacity(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        text_opacity: f32,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -5023,7 +5034,7 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();
-            let opacity = self.element_opacity();
+            let opacity = self.element_opacity() * text_opacity;
             let mask_chain = self.mask_chain();
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {

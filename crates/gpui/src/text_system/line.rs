@@ -526,11 +526,12 @@ fn paint_line(
                 if max_glyph_bounds.intersects(&content_mask.bounds) {
                     let vertical_offset = point(px(0.0), glyph.position.y);
                     if glyph.is_emoji {
-                        window.paint_emoji(
+                        window.paint_emoji_with_opacity(
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
+                            color.alpha,
                         )?;
                     } else {
                         window.paint_glyph(
@@ -788,6 +789,99 @@ mod tests {
             text: SharedString::new(text),
             decoration_runs: SmallVec::from(decorations.to_vec()),
         }
+    }
+
+    #[hgpui::test]
+    fn sync_p1_emoji_multiplies_text_and_element_opacity(cx: &mut crate::TestAppContext) {
+        use crate::{IntoElement, Styled, canvas, hsla};
+        use std::borrow::Cow;
+
+        let view = cx.add_empty_window();
+        let font_size = px(16.);
+        let glyph_id = GlyphId(0);
+        let font_id = FontId(0);
+        let tile = view.update(|window, _| {
+            // Seed a single deterministic color glyph so the paint test does not depend
+            // on installed emoji fonts or a real GPU.
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size,
+                subpixel_variant: Default::default(),
+                scale_factor: window.scale_factor(),
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(DevicePixels(1), DevicePixels(1)),
+            };
+            window
+                .text_system()
+                .raster_bounds
+                .write()
+                .insert(params.clone(), bounds);
+            window
+                .platform_window
+                .sprite_atlas()
+                .get_or_insert_with(&params.into(), &mut || {
+                    Ok(Some((bounds.size, Cow::Borrowed(&[10, 20, 40, 255]))))
+                })
+                .unwrap()
+                .unwrap()
+        });
+
+        view.draw(point(px(0.), px(0.)), size(px(120.), px(60.)), |_, _| {
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| {
+                    window.with_element_opacity(Some(0.5), |window| {
+                        for (index, alpha) in [0.25, 1., 0.].into_iter().enumerate() {
+                            let mut line = make_shaped_line(
+                                "x",
+                                &[(0, 0.)],
+                                16.,
+                                &[DecorationRun {
+                                    len: 1,
+                                    color: hsla(0., 0., 1., alpha),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }],
+                            );
+                            Arc::get_mut(&mut line.layout).unwrap().runs[0].glyphs[0].is_emoji = true;
+                            line.paint(
+                                point(px(5. + 20. * index as f32), px(5.)),
+                                px(16.),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .unwrap();
+                        }
+                        // The existing single-glyph API has no run color.
+                        window
+                            .paint_emoji(point(px(65.), px(15.)), font_id, glyph_id, font_size)
+                            .unwrap();
+                    });
+                },
+            )
+            .size_full()
+            .into_any_element()
+        });
+
+        view.update(|window, _| {
+            let sprites = &window.rendered_frame.scene.polychrome_sprites;
+            assert_eq!(
+                sprites.iter().map(|sprite| sprite.opacity).collect::<Vec<_>>(),
+                [0.125, 0.5, 0., 0.5],
+            );
+            assert!(sprites.iter().all(|sprite| {
+                sprite.tile == tile && sprite.grayscale == false.into()
+            }));
+        });
     }
 
     #[test]
