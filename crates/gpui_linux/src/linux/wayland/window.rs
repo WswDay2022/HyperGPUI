@@ -13,7 +13,7 @@ use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
+    Connection, Proxy,
     protocol::{wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -102,6 +102,9 @@ pub struct WaylandWindowState {
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
+    title: Option<String>,
+    window_min_size: Option<Size<Pixels>>,
+    transient: bool,
     appearance: WindowAppearance,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     viewport: Option<wp_viewport::WpViewport>,
@@ -123,6 +126,10 @@ pub struct WaylandWindowState {
     active: bool,
     hovered: bool,
     visible: bool,
+    toplevel_commit_sent: bool,
+    toplevel_mapped: bool,
+    visibility_sync: Option<ObjectId>,
+    pending_frame_callback: Option<ObjectId>,
     pub(crate) force_render_after_recovery: bool,
     renderer_presented: bool,
     in_progress_configure: Option<InProgressConfigure>,
@@ -249,11 +256,6 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
-        let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
-
-        if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
-            toplevel.set_parent(xdg_parent.as_ref());
-        }
 
         let dialog = if params.kind == WindowKind::Dialog {
             let dialog = globals.dialog.as_ref().map(|dialog| {
@@ -270,10 +272,6 @@ impl WaylandSurfaceState {
         } else {
             None
         };
-
-        if let Some(size) = params.window_min_size {
-            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
-        }
 
         // Attempt to set up window decorations based on the requested configuration
         let decoration = globals
@@ -582,22 +580,11 @@ impl WaylandWindowState {
             )?
         };
 
-        if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(title.to_string());
-            }
-
-            if let Some(app_id) = options.app_id.as_ref() {
-                xdg_state.toplevel.set_app_id(app_id.clone());
-            }
-
-            // Set max window size based on the GPU's maximum texture dimension.
-            // This prevents the window from being resized larger than what the GPU can render.
-            let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
-        }
+        let title = options
+            .titlebar
+            .and_then(|titlebar| titlebar.title)
+            .map(|title| title.to_string());
+        let transient = matches!(options.kind, WindowKind::Floating | WindowKind::Dialog);
 
         Ok(Self {
             surface_state,
@@ -606,6 +593,9 @@ impl WaylandWindowState {
             children: FxHashMap::default(),
             surface,
             app_id: options.app_id,
+            title,
+            window_min_size: options.window_min_size,
+            transient,
             blur: None,
             viewport,
             globals,
@@ -629,6 +619,10 @@ impl WaylandWindowState {
             active: false,
             hovered: false,
             visible: options.show,
+            toplevel_commit_sent: false,
+            toplevel_mapped: false,
+            visibility_sync: None,
+            pending_frame_callback: None,
             force_render_after_recovery: false,
             renderer_presented: false,
             in_progress_window_controls: None,
@@ -636,6 +630,62 @@ impl WaylandWindowState {
             client_inset: None,
             accesskit_adapter: None,
         })
+    }
+
+    fn can_present(&self) -> bool {
+        !matches!(self.surface_state, WaylandSurfaceState::Xdg(_))
+            || (self.visible && self.acknowledged_first_configure)
+    }
+
+    fn begin_toplevel_map(&mut self) {
+        let WaylandSurfaceState::Xdg(xdg) = &self.surface_state else {
+            return;
+        };
+        if !self.visible || self.toplevel_commit_sent || self.visibility_sync.is_some() {
+            return;
+        }
+
+        // An unmap resets the toplevel attributes. Replay them before the empty commit.
+        if let Some(title) = &self.title {
+            xdg.toplevel.set_title(title.clone());
+        }
+        if let Some(app_id) = &self.app_id {
+            xdg.toplevel.set_app_id(app_id.clone());
+        }
+        if let Some(size) = self.window_min_size {
+            xdg.toplevel
+                .set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+        }
+        // Prevent resize beyond the renderer's maximum texture dimension.
+        let max_texture_size = self.renderer.max_texture_size() as i32;
+        xdg.toplevel
+            .set_max_size(max_texture_size, max_texture_size);
+        if self.transient {
+            let parent = self.parent.as_ref().and_then(|parent| parent.toplevel());
+            xdg.toplevel.set_parent(parent.as_ref());
+        }
+        if self.maximized {
+            xdg.toplevel.set_maximized();
+        }
+        if self.fullscreen {
+            xdg.toplevel.set_fullscreen(None);
+        }
+        self.surface.commit();
+        self.toplevel_commit_sent = true;
+    }
+
+    fn sync_visibility(&mut self) {
+        if self.visibility_sync.is_none()
+            && let Some(backend) = self.surface.backend().upgrade()
+        {
+            let connection = Connection::from_backend(backend);
+            self.visibility_sync = Some(
+                connection
+                    .display()
+                    .sync(&self.globals.qh, self.surface.id())
+                    .id(),
+            );
+        }
     }
 
     pub fn is_transparent(&self) -> bool {
@@ -794,8 +844,11 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
         });
 
-        // Kick things off
-        surface.commit();
+        if matches!(this.borrow().surface_state, WaylandSurfaceState::Xdg(_)) {
+            this.borrow_mut().begin_toplevel_map();
+        } else {
+            surface.commit();
+        }
 
         Ok((this, surface.id()))
     }
@@ -849,19 +902,48 @@ impl WaylandWindowStatePtr {
         state.children.values().any(|&blocking| blocking)
     }
 
+    pub(crate) fn accept_frame_callback(&self, callback: &ObjectId) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.visibility_sync.as_ref() == Some(callback) {
+            state.visibility_sync = None;
+            if state.visible && state.acknowledged_first_configure {
+                // The window was hidden before presenting a buffer; its configure is still valid.
+                drop(state);
+                self.frame();
+            } else {
+                state.begin_toplevel_map();
+            }
+            return false;
+        }
+        if state.pending_frame_callback.as_ref() != Some(callback) {
+            return false;
+        }
+        state.pending_frame_callback = None;
+        state.can_present()
+    }
+
     pub fn frame(&self) {
         let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
+        if !state.can_present() {
+            return;
+        }
+        if state.pending_frame_callback.is_none() {
+            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+            state.pending_frame_callback = Some(callback.id());
+        }
         state.resize_throttle = false;
-        let force_render = state.force_render_after_recovery;
-        state.force_render_after_recovery = false;
+        let require_presentation =
+            matches!(state.surface_state, WaylandSurfaceState::Xdg(_)) && !state.toplevel_mapped;
+        // A new map needs a buffer even if the window's contents did not change.
+        let force_render =
+            std::mem::take(&mut state.force_render_after_recovery) || require_presentation;
         drop(state);
 
         let mut cb = self.callbacks.borrow_mut();
         if let Some(fun) = cb.request_frame.as_mut() {
             fun(RequestFrameOptions {
                 force_render,
-                ..Default::default()
+                require_presentation,
             });
             self.update_ime_enabled();
         }
@@ -894,6 +976,14 @@ impl WaylandWindowStatePtr {
         if let xdg_surface::Event::Configure { serial } = event {
             {
                 let mut state = self.state.borrow_mut();
+                if matches!(state.surface_state, WaylandSurfaceState::Xdg(_))
+                    && !state.toplevel_commit_sent
+                {
+                    // Configures queued before the unmap are not for the next map cycle.
+                    state.in_progress_configure = None;
+                    state.in_progress_window_controls = None;
+                    return;
+                }
                 if let Some(window_controls) = state.in_progress_window_controls.take() {
                     state.window_controls = window_controls;
 
@@ -913,7 +1003,10 @@ impl WaylandWindowStatePtr {
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
                     // Limit interactive resizes to once per vblank
-                    if configure.resizing && state.resize_throttle {
+                    if configure.resizing
+                        && state.resize_throttle
+                        && state.acknowledged_first_configure
+                    {
                         state.surface_state.ack_configure(serial);
                         return;
                     } else if configure.resizing {
@@ -939,6 +1032,12 @@ impl WaylandWindowStatePtr {
                 }
             }
             let mut state = self.state.borrow_mut();
+            // An app callback above may have hidden the toplevel during this configure.
+            if matches!(state.surface_state, WaylandSurfaceState::Xdg(_))
+                && !state.toplevel_commit_sent
+            {
+                return;
+            }
             state.surface_state.ack_configure(serial);
 
             let window_geometry = inset_by_tiling(
@@ -1616,11 +1715,30 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
         state.visible = visible;
-        if visible {
+        if !matches!(state.surface_state, WaylandSurfaceState::Xdg(_)) {
+            if !visible {
+                state.surface.attach(None, 0, 0);
+            }
             state.surface.commit();
+        } else if visible {
+            if state.acknowledged_first_configure {
+                state.sync_visibility();
+            } else {
+                state.begin_toplevel_map();
+            }
         } else {
-            state.surface.attach(None, 0, 0);
-            state.surface.commit();
+            state.renderer_presented = false;
+            if state.toplevel_mapped {
+                state.pending_frame_callback = None;
+                state.surface.attach(None, 0, 0);
+                state.surface.commit();
+                state.acknowledged_first_configure = false;
+                state.toplevel_commit_sent = false;
+                state.toplevel_mapped = false;
+                state.resize_throttle = false;
+                // Wait for the compositor to process the unmap before starting another map.
+                state.sync_visibility();
+            }
         }
     }
 
@@ -1635,7 +1753,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        state.title = Some(title.to_owned());
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
         }
     }
@@ -1745,6 +1865,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
+        if !state.can_present() {
+            return;
+        }
 
         if state.renderer.device_lost() {
             let raw_window = RawWindow {
@@ -1769,6 +1892,9 @@ impl PlatformWindow for WaylandWindow {
         }
 
         state.renderer_presented = state.renderer.draw(scene);
+        if state.renderer_presented && matches!(state.surface_state, WaylandSurfaceState::Xdg(_)) {
+            state.toplevel_mapped = true;
+        }
 
         if state.renderer.needs_redraw() {
             state.force_render_after_recovery = true;
@@ -1780,7 +1906,7 @@ impl PlatformWindow for WaylandWindow {
 
         // Work around a bug in old versions of wlroots where committing without a buffer attached
         // can cause invalid synchronization that leads to graphical corruption.
-        if !state.renderer_presented {
+        if state.can_present() && !state.renderer_presented {
             state.surface.commit();
         }
 
@@ -1873,8 +1999,11 @@ impl PlatformWindow for WaylandWindow {
 
         // Commit so the new input region applies immediately. Otherwise it
         // waits for the next frame, which could be the very click we want to
-        // allow passing through.
-        state.surface.commit();
+        // allow passing through. Before the toplevel is configured, the next map
+        // commit will apply the input region instead.
+        if state.can_present() {
+            state.surface.commit();
+        }
     }
 
     fn window_decorations(&self) -> Decorations {

@@ -1332,25 +1332,23 @@ delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(
         state: &mut WaylandClientStatePtr,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         event: wl_callback::Event,
         surface_id: &ObjectId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = state.get_client();
-        let mut state = client.borrow_mut();
-        let Some(window) = get_window(&mut state, surface_id) else {
-            return;
-        };
-        let kinetic_input = if let wl_callback::Event::Done { .. } = event {
-            state.kinetic_scroll.tick(&window)
-        } else {
-            None
-        };
-        drop(state);
-
         if let wl_callback::Event::Done { .. } = event {
+            let client = state.get_client();
+            let window = get_window(&mut client.borrow_mut(), surface_id);
+            let Some(window) = window else {
+                return;
+            };
+            // Ignore callbacks from an earlier map, including their kinetic scroll ticks.
+            if !window.accept_frame_callback(&callback.id()) {
+                return;
+            }
+            let kinetic_input = client.borrow_mut().kinetic_scroll.tick(&window);
             window.frame();
             if let Some((window, input)) = kinetic_input {
                 window.handle_input(input);
