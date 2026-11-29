@@ -470,14 +470,18 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Simulate resizing the window.
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
-        let window_id = self.handle.window_id();
-        let mut app = self.app.borrow_mut();
-        if let Some(Some(window)) = app.windows.get_mut(window_id) {
-            if let Some(test_window) = window.platform_window.as_test() {
-                test_window.simulate_resize(size);
-            }
+        let test_window = self
+            .app
+            .borrow_mut()
+            .windows
+            .get_mut(self.handle.window_id())
+            .and_then(Option::as_mut)
+            .and_then(|window| window.platform_window.as_test())
+            .cloned();
+        // TestWindow calls back into the app synchronously on resize.
+        if let Some(mut test_window) = test_window {
+            test_window.simulate_resize(size);
         }
-        drop(app);
         self.background_executor.run_until_parked();
     }
 
@@ -537,6 +541,20 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().child(format!("Count: {}", self.count))
         }
+    }
+
+    #[test]
+    fn sync_p1_simulated_resize_updates_platform_and_viewport() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(Counter::new);
+        let size = crate::size(crate::px(321.), crate::px(123.));
+
+        window.simulate_resize(size);
+
+        window.update(|_, window, _| {
+            assert_eq!(window.platform_window.content_size(), size);
+            assert_eq!(window.viewport_size(), size);
+        });
     }
 
     #[test]
