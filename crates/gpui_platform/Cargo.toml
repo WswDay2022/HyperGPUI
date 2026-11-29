@@ -13,7 +13,8 @@ workspace = true
 path = "src/gpui_platform.rs"
 
 [features]
-default = ["font-kit"]
+# Preserve the desktop facade's default; workspace callers select their own backends.
+default = ["font-kit", "wayland", "x11"]
 font-kit = ["hgpui_macos/font-kit"]
 test-support = ["hgpui/test-support", "hgpui_macos/test-support"]
 screen-capture = [

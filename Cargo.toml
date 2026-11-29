@@ -186,7 +186,7 @@ tokio = { version = "1" }
 
 hgpui = { path = "./crates/gpui", version = "0.2.3", default-features = false }
 hgpui_render = { path = "./crates/gpui_render", version = "0.1.0" }
-hgpui_platform = { path = "./crates/gpui_platform", version = "0.1.0" }
+hgpui_platform = { path = "./crates/gpui_platform", version = "0.1.0", default-features = false }
 hgpui_linux = { path = "./crates/gpui_linux", version = "0.1.0", default-features = false }
 hgpui_macos = { path = "./crates/gpui_macos", version = "0.1.0" }
 hgpui_windows = { path = "./crates/gpui_windows", version = "0.1.0" }
