@@ -10,10 +10,10 @@ use anyhow::{Result, anyhow};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, BenchDispatcher,
-    Bounds, Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, Platform,
-    PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation, Task, TestPlatform,
-    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions,
+    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor,
+    BenchDispatcher, Bounds, Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor,
+    Global, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation, Task,
+    TestPlatform, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions,
     app::GpuiBorrow,
     profiler::{self, FrameTiming, FrameTimingCollector},
 };
@@ -274,7 +274,7 @@ pub struct BenchAppContext<'a, 'measurement> {
 }
 
 impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
-    /// Creates a new benchmark app context backed by the provided platform.
+    /// Creates a benchmark app context with an empty asset source.
     ///
     /// The platform's executors must be backed by a [`BenchDispatcher`]
     /// (see [`bench_platform`]) so the context can drain foreground work via
@@ -284,10 +284,29 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         benchmark_name: Option<&'static str>,
         bencher: &'a mut criterion::Bencher<'measurement>,
     ) -> Self {
-        Self::build(platform, benchmark_name, bencher, BenchReport::default())
+        Self::new_with_asset_source(platform, benchmark_name, bencher, Arc::new(()))
     }
 
-    /// Creates a new benchmark app context backed by the provided platform.
+    /// Like [`Self::new`], with an explicit asset source for the benchmark app and its SVG renderer.
+    ///
+    /// Use a source such as [`crate::AssetRegistry`] to supply benchmark fixtures.
+    /// This does not enable network access.
+    pub fn new_with_asset_source(
+        platform: Rc<dyn Platform>,
+        benchmark_name: Option<&'static str>,
+        bencher: &'a mut criterion::Bencher<'measurement>,
+        asset_source: Arc<dyn AssetSource>,
+    ) -> Self {
+        Self::build(
+            platform,
+            benchmark_name,
+            bencher,
+            BenchReport::default(),
+            asset_source,
+        )
+    }
+
+    /// Creates a benchmark app context with an empty asset source and a shared report.
     ///
     /// The platform's executors must be backed by a [`BenchDispatcher`]
     /// (see [`bench_platform`]) so the context can drain foreground work via
@@ -299,7 +318,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement>,
         report: BenchReport,
     ) -> Self {
-        Self::build(platform, benchmark_name, bencher, report)
+        Self::build(platform, benchmark_name, bencher, report, Arc::new(()))
     }
 
     fn build(
@@ -307,6 +326,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         benchmark_name: Option<&'static str>,
         bencher: &'a mut criterion::Bencher<'measurement>,
         report: BenchReport,
+        asset_source: Arc<dyn AssetSource>,
     ) -> Self {
         let background_executor = platform.background_executor();
         // Validate up front so misconfiguration fails at construction with a
@@ -317,8 +337,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
              BenchDispatcher; construct one with hgpui::bench_platform"
         );
         let foreground_executor = platform.foreground_executor();
-        let asset_source = Arc::new(());
-        let http_client = http_client::FakeHttpClient::with_404_response();
+        let http_client = crate::http_client::FakeHttpClient::with_404_response();
         let app = App::new_app(platform, asset_source, http_client);
 
         Self {
@@ -604,6 +623,16 @@ impl AppContext for BenchAppContext<'_, '_> {
     }
 }
 
+impl crate::AppContextExt for BenchAppContext<'_, '_> {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(&mut self.app.borrow_mut())
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        self.app.global_entities_snapshot()
+    }
+}
+
 /// A window-specific context for GPUI benchmarks.
 ///
 /// This is separate from `VisualTestContext`; it provides access to a benchmark
@@ -725,6 +754,16 @@ impl AppContext for BenchWindowContext<'_, '_> {
     }
 }
 
+impl crate::AppContextExt for BenchWindowContext<'_, '_> {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        crate::AppContextExt::with_app_mut(&mut self.cx, f)
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        crate::AppContextExt::global_entities(&self.cx)
+    }
+}
+
 impl VisualContext for BenchWindowContext<'_, '_> {
     type Result<T> = Result<T>;
 
@@ -777,5 +816,73 @@ impl VisualContext for BenchWindowContext<'_, '_> {
         self.window.update(&mut self.cx, |_, window, cx| {
             entity.read(cx).focus_handle(cx).focus(window, cx)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use crate::{AssetRegistry, DevicePixels, NoopTextSystem, RenderSvgParams, size};
+
+    use super::{BenchAppContext, bench_platform};
+
+    #[test]
+    fn benchmark_assets_are_opt_in() {
+        const NAME: &str = "benchmark_assets_are_opt_in";
+        const PATH: &str = "fixtures/arrow_circle.svg";
+        const BYTES: &[u8] = include_bytes!("../../examples/legacy/image/arrow_circle.svg");
+
+        let platform = bench_platform(None, Arc::new(NoopTextSystem::new()));
+        let mut assets = AssetRegistry::default();
+        assets.insert(PATH, BYTES).unwrap();
+        let assets = Arc::new(assets);
+        let params = RenderSvgParams {
+            path: PATH.into(),
+            size: size(DevicePixels(32), DevicePixels(32)),
+        };
+        let mut criterion = criterion::Criterion::default()
+            .without_plots()
+            .sample_size(10)
+            .nresamples(100)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function(NAME, |bencher| {
+            let empty = BenchAppContext::new(platform.clone(), Some(NAME), bencher);
+            empty.read(|app| {
+                assert!(app.asset_source().load_bytes(PATH).unwrap().is_none());
+                assert!(
+                    app.svg_renderer()
+                        .render_alpha_mask(&params, None)
+                        .unwrap()
+                        .is_none()
+                );
+            });
+            empty.teardown();
+
+            let cx = BenchAppContext::new_with_asset_source(
+                platform.clone(),
+                Some(NAME),
+                bencher,
+                assets.clone(),
+            );
+            cx.read(|app| {
+                assert_eq!(
+                    app.asset_source().load_bytes(PATH).unwrap().as_deref(),
+                    Some(BYTES)
+                );
+                let (size, mask) = app
+                    .svg_renderer()
+                    .render_alpha_mask(&params, None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(size, params.size);
+                assert!(mask.into_iter().any(|alpha| alpha != 0));
+            });
+            cx.teardown();
+            // Criterion needs one iteration even though the assertions are setup checks.
+            bencher.iter(|| ());
+        });
     }
 }

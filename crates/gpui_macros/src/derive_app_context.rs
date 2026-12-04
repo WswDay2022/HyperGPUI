@@ -1,21 +1,42 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, parse_macro_input};
-
-use crate::get_simple_attribute_field;
+use syn::{Data, DeriveInput, Fields, Type, parse_macro_input, parse_quote};
 
 pub fn derive_app_context(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
 
-    let Some(app_variable) = get_simple_attribute_field(&ast, "app") else {
+    let app_field = match &ast.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(fields) => fields
+                .named
+                .iter()
+                .find(|field| field.attrs.iter().any(|attr| attr.path().is_ident("app"))),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(app_field) = app_field else {
         return quote! {
             compile_error!("Derive must have an #[app] attribute to detect the &mut App field");
         }
         .into();
     };
+    let app_variable = &app_field.ident;
+    let app_type = match &app_field.ty {
+        Type::Reference(reference) => &*reference.elem,
+        ty => ty,
+    };
 
     let type_name = &ast.ident;
     let (impl_generics, type_generics, where_clause) = ast.generics.split_for_impl();
+    let mut ext_generics = ast.generics.clone();
+    // Keep this impl conditional even for a concrete field of a type that only
+    // implements the legacy AppContext operations.
+    ext_generics
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(for<'__hgpui_app_context> #app_type: hgpui::AppContextExt));
+    let (_, _, ext_where_clause) = ext_generics.split_for_impl();
 
     let r#gen = quote! {
         impl #impl_generics hgpui::AppContext for #type_name #type_generics
@@ -111,6 +132,23 @@ pub fn derive_app_context(input: TokenStream) -> TokenStream {
                 G: hgpui::Global,
             {
                 self.#app_variable.read_global(callback)
+            }
+        }
+
+        impl #impl_generics hgpui::AppContextExt for #type_name #type_generics
+        #ext_where_clause
+        {
+            fn with_app_mut<__HgpuiResult>(
+                &mut self,
+                f: impl FnOnce(&mut hgpui::App) -> __HgpuiResult,
+            ) -> __HgpuiResult {
+                <#app_type as hgpui::AppContextExt>::with_app_mut(&mut self.#app_variable, f)
+            }
+
+            fn global_entities<__HgpuiEntity: 'static>(
+                &self,
+            ) -> impl Iterator<Item = hgpui::Entity<__HgpuiEntity>> {
+                <#app_type as hgpui::AppContextExt>::global_entities(&self.#app_variable)
             }
         }
     };

@@ -75,7 +75,6 @@ TRACKED_CRATES: dict[str, str] = {
     "gpui_platform": "gpui_platform",
     "gpui_shared_string": "gpui_shared_string",
     "gpui_tokio": "gpui_tokio",
-    "gpui_web": "gpui_web",
     "gpui_wgpu": "gpui_wgpu",
     "gpui_windows": "gpui_windows",
     # vendored + renamed from upstream (fork dir -> upstream path)

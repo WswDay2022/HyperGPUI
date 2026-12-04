@@ -68,6 +68,10 @@ pub(crate) struct A11yDebug {
 }
 
 impl A11yDebug {
+    pub(crate) fn snapshot(&self) -> Option<(&TreeUpdate, u64)> {
+        Some((self.last_tree_update.as_ref()?, self.frame_number))
+    }
+
     pub(crate) fn capture(
         &mut self,
         update: &TreeUpdate,

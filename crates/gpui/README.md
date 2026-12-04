@@ -1,7 +1,9 @@
 # Welcome to GPUI!
 
 GPUI is a hybrid immediate and retained mode, GPU accelerated, UI framework
-for Rust, designed to support a wide variety of applications.
+for Rust, designed to support native desktop applications. Hgpui does not support
+building applications for WebAssembly and embedding them in a web page. This does
+not restrict the use of a native WebView inside a desktop application.
 
 ## Getting Started
 
@@ -41,6 +43,17 @@ The features on `hgpui_platform` are platform-specific, so the list above is a s
     ```
 
 - **Windows** — no features are required. Windowing uses Win32 and text uses DirectWrite. `font-kit` has no effect here.
+
+### Image codecs
+
+`hgpui` and `hgpui_platform` enable `image-default-formats` by default, retaining
+all of the `image` crate's default codecs. To keep only the baseline codecs, set
+`default-features = false` on both dependencies and enable the platform features
+you need (for example, `wayland` on `hgpui_platform`). PNG, JPEG, animated GIF
+and WebP are still supported, as are SVG and the Windows clipboard's BMP path.
+Enable `image-default-formats` on either dependency to restore the full set.
+Cargo unifies features, so another dependency can also enable additional codecs.
+`Img::extensions()` still lists the formats the full build recognizes.
 
 ### Additional Topics
 

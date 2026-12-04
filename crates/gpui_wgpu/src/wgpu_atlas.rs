@@ -380,7 +380,7 @@ fn swizzle_upload_data(bytes: &[u8], format: wgpu::TextureFormat) -> Vec<u8> {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
     // Previously: use super::*; Explicit imports keep hgpui's test macro out of scope.
     use super::{WgpuAtlas, swizzle_upload_data};

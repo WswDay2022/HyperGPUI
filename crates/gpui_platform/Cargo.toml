@@ -13,9 +13,10 @@ workspace = true
 path = "src/gpui_platform.rs"
 
 [features]
-# Preserve the desktop facade's default; workspace callers select their own backends.
-default = ["font-kit", "wayland", "x11"]
-font-kit = ["hgpui_macos/font-kit"]
+# Preserve the desktop facade's defaults; workspace callers select their own features.
+default = ["font-kit", "wayland", "x11", "image-default-formats"]
+image-default-formats = ["hgpui/image-default-formats"]
+font-kit = ["hgpui/font-kit", "hgpui_macos/font-kit"]
 test-support = ["hgpui/test-support", "hgpui_macos/test-support"]
 screen-capture = [
   "hgpui/screen-capture",
@@ -39,7 +40,3 @@ hgpui = { workspace = true, features = ["windows-manifest"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 hgpui_linux.workspace = true
-
-[target.'cfg(target_family = "wasm")'.dependencies]
-hgpui_web.workspace = true
-console_error_panic_hook.workspace = true

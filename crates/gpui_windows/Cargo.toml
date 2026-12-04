@@ -31,7 +31,8 @@ collections.workspace = true
 dunce.workspace = true
 etagere.workspace = true
 futures.workspace = true
-image.workspace = true
+# Win32 clipboard DIB data is exposed to GPUI as BMP.
+image = { workspace = true, features = ["bmp"] }
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true

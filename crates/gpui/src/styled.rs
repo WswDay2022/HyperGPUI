@@ -11,6 +11,8 @@ pub use hgpui_macros::{
     visibility_style_methods,
 };
 use palette::{Hsla, IntoColor};
+use refineable::Refineable;
+
 const ELLIPSIS: SharedString = SharedString::new_static("…");
 
 /// A trait for elements that can be styled.
@@ -23,6 +25,12 @@ const ELLIPSIS: SharedString = SharedString::new_static("…");
 pub trait Styled: Sized {
     /// Returns a reference to the style memory of this element.
     fn style(&mut self) -> &mut StyleRefinement;
+
+    /// Applies the specified style properties without resetting unspecified ones.
+    fn refine_style(mut self, refinement: &StyleRefinement) -> Self {
+        self.style().refine(refinement);
+        self
+    }
 
     hgpui_macros::style_helpers!();
     hgpui_macros::visibility_style_methods!();
@@ -395,18 +403,22 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the line wrapping behavior for the element's text.
+    fn whitespace(mut self, white_space: WhiteSpace) -> Self {
+        self.text_style().white_space = Some(white_space);
+        self
+    }
+
     /// Sets the whitespace of the element to `normal`.
     /// [Docs](https://tailwindcss.com/docs/whitespace#normal)
-    fn whitespace_normal(mut self) -> Self {
-        self.text_style().white_space = Some(WhiteSpace::Normal);
-        self
+    fn whitespace_normal(self) -> Self {
+        self.whitespace(WhiteSpace::Normal)
     }
 
     /// Sets the whitespace of the element to `nowrap`.
     /// [Docs](https://tailwindcss.com/docs/whitespace#nowrap)
-    fn whitespace_nowrap(mut self) -> Self {
-        self.text_style().white_space = Some(WhiteSpace::Nowrap);
-        self
+    fn whitespace_nowrap(self) -> Self {
+        self.whitespace(WhiteSpace::Nowrap)
     }
 
     /// Sets the truncate overflowing text with an ellipsis (…) at the end if needed.
@@ -1420,6 +1432,40 @@ pub trait Styled: Sized {
 mod tests {
     use super::*;
     use crate::{CssTransform, div, px, radians};
+
+    #[test]
+    fn whitespace_matches_existing_wrap_setters() {
+        for (whitespace, mut shortcut) in [
+            (WhiteSpace::Normal, div().whitespace_normal()),
+            (WhiteSpace::Nowrap, div().whitespace_nowrap()),
+        ] {
+            assert_eq!(div().whitespace(whitespace).style(), shortcut.style());
+            assert_eq!(shortcut.style().text.white_space, Some(whitespace));
+        }
+    }
+
+    #[test]
+    fn refine_style_preserves_unspecified_properties_and_grid_endpoints() {
+        let patch = StyleRefinement::default()
+            .whitespace(WhiteSpace::Nowrap)
+            .row_end_auto();
+        let mut element = div()
+            .grid()
+            .row_start(2)
+            .row_end(4)
+            .col_start(3)
+            .whitespace_normal()
+            .text_sm()
+            .refine_style(&patch);
+        let mut expected = div()
+            .grid()
+            .row_start(2)
+            .row_end_auto()
+            .col_start(3)
+            .whitespace_nowrap()
+            .text_sm();
+        assert_eq!(element.style(), expected.style());
+    }
 
     /// The generated shortcuts must be exactly `transform(identity + fn)`, and chaining them must
     /// compose in call order the way CSS composes functions inside one `transform` property.

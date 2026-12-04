@@ -100,7 +100,7 @@ pub trait Element: 'static + IntoElement {
     );
 
     /// Returns the accessible role for this element, if any.
-    /// Elements that return `None` are not included in the accessibility tree.
+    /// Elements that return `None` are omitted unless they need a hidden subtree marker.
     ///
     /// Note: inclusion in accessibility tree requires non-`None` [`id`][Element::id].
     ///
@@ -109,8 +109,16 @@ pub trait Element: 'static + IntoElement {
         None
     }
 
+    /// Whether to hide this element and its descendants from assistive technology
+    /// without changing their rendering or input behavior.
+    ///
+    /// An identified hidden element gets a hidden marker even without a role.
+    fn is_a11y_hidden(&self) -> bool {
+        false
+    }
+
     /// Write accessibility properties to the given node.
-    /// Called only when `a11y_role()` returns `Some`.
+    /// Called only when this element contributes a visible accessibility node.
     ///
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     fn write_a11y_info(&self, _node: &mut accesskit::Node) {}
@@ -386,17 +394,20 @@ impl<E: Element> Drawable<E> {
 
                 let bounds = window.layout_bounds(layout_id);
 
-                // Intersect with content mask to get visible bounds for accessibility.
-                // Scrolled-out elements should have empty/zero visible bounds.
-                let content_mask = window.content_mask();
-                let visible_bounds = bounds.intersect(&content_mask.bounds);
-
+                let ancestor_hidden = window.a11y.hidden_subtree;
                 let mut pushed_a11y_node = false;
-                if window.a11y.is_active() {
+                if window.a11y.is_active() && !ancestor_hidden {
+                    let hidden = self.element.is_a11y_hidden();
+                    window.a11y.hidden_subtree = hidden;
                     if let Some(global_id) = global_id.as_ref() {
-                        if let Some(role) = self.element.a11y_role() {
+                        let role = self.element.a11y_role();
+                        if hidden || role.is_some() {
                             let node_id = global_id.accesskit_node_id();
-                            let mut node = accesskit::Node::new(role);
+                            let mut node = accesskit::Node::new(
+                                role.unwrap_or(accesskit::Role::GenericContainer),
+                            );
+                            // Scrolled-out elements must have empty visible bounds.
+                            let visible_bounds = bounds.intersect(&window.content_mask().bounds);
                             let scale = window.scale_factor();
                             node.set_bounds(accesskit::Rect {
                                 x0: (visible_bounds.origin.x.0 * scale) as f64,
@@ -404,8 +415,13 @@ impl<E: Element> Drawable<E> {
                                 x1: ((visible_bounds.origin.x.0 + visible_bounds.size.width.0) * scale) as f64,
                                 y1: ((visible_bounds.origin.y.0 + visible_bounds.size.height.0) * scale) as f64,
                             });
-                            self.element.write_a11y_info(&mut node);
-                            window.a11y.node_bounds.insert(node_id, visible_bounds);
+                            if hidden {
+                                node.set_hidden();
+                                window.a11y.blocked_action_nodes.insert(node_id);
+                            } else {
+                                self.element.write_a11y_info(&mut node);
+                                window.a11y.node_bounds.insert(node_id, visible_bounds);
+                            }
                             pushed_a11y_node = window.a11y.nodes.push(node_id, node);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
@@ -441,7 +457,7 @@ impl<E: Element> Drawable<E> {
                 window.next_frame.dispatch_tree.pop_node();
 
                 if pushed_a11y_node {
-                    if let Some(global_id) = global_id.as_ref() {
+                    if !window.a11y.hidden_subtree && let Some(global_id) = global_id.as_ref() {
                         #[cfg(debug_assertions)]
                         let creator = crate::window::a11y::debug::NodeCreator {
                             view: window
@@ -465,6 +481,7 @@ impl<E: Element> Drawable<E> {
                     }
                     window.a11y.nodes.pop();
                 }
+                window.a11y.hidden_subtree = ancestor_hidden;
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();

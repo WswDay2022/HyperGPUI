@@ -1,6 +1,4 @@
-#[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
-#[cfg(not(target_family = "wasm"))]
 use hgpui::ResultExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,13 +41,11 @@ pub struct WgpuDeviceRequirements {
 /// On DX12 that costs a lot of CPU time and memory — enough to make debug builds look
 /// far slower and heavier than the DirectX backend. Use the release flags instead and
 /// let developers opt in explicitly with `WGPU_DEBUG=1` / `WGPU_VALIDATION=1`.
-#[cfg(not(target_family = "wasm"))]
 fn instance_flags() -> wgpu::InstanceFlags {
     wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env()
 }
 
 impl WgpuContext {
-    #[cfg(not(target_family = "wasm"))]
     pub fn new(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
@@ -59,7 +55,6 @@ impl WgpuContext {
         Self::new_with_options(instance, surface, compositor_gpu, false, extra_requirements)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn new_rejecting_software(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
@@ -74,7 +69,6 @@ impl WgpuContext {
     /// if no Vulkan adapter can successfully configure the surface.
     /// This avoids loading Mesa's GL stack (libEGL, libgallium, libLLVM) unnecessarily.
     /// On Windows, it uses the provided instance (which should be DX12).
-    #[cfg(not(target_family = "wasm"))]
     pub fn new_with_lazy_gl(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
@@ -201,7 +195,6 @@ impl WgpuContext {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn new_with_options(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
@@ -251,46 +244,6 @@ impl WgpuContext {
             adapter.get_info().name,
             adapter.get_info().backend
         );
-
-        Ok(Self {
-            instance,
-            adapter,
-            device: Arc::new(device),
-            queue: Arc::new(queue),
-            dual_source_blending,
-            color_texture_format,
-            device_lost,
-        })
-    }
-
-    #[cfg(target_family = "wasm")]
-    pub async fn new_web() -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
-            flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: None,
-        });
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to request GPU adapter: {e}"))?;
-
-        log::info!(
-            "Selected GPU adapter: {:?} ({:?})",
-            adapter.get_info().name,
-            adapter.get_info().backend
-        );
-
-        let device_lost = Arc::new(AtomicBool::new(false));
-        let (device, queue, dual_source_blending, color_texture_format) =
-            Self::create_device(&adapter, None).await?;
 
         Ok(Self {
             instance,
@@ -370,7 +323,6 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Box<dyn wgpu::wgt::WgpuHasDisplayHandle>) -> wgpu::Instance {
         Self::instance_with_backends(display, Self::preferred_backends())
     }
@@ -378,7 +330,6 @@ impl WgpuContext {
     /// Returns the preferred backends for the current platform.
     /// On Windows, only DX12 is used.
     /// On other platforms, we prefer Vulkan first, with GL as a fallback.
-    #[cfg(not(target_family = "wasm"))]
     fn preferred_backends() -> wgpu::Backends {
         #[cfg(target_os = "windows")]
         return wgpu::Backends::DX12;
@@ -387,7 +338,6 @@ impl WgpuContext {
     }
 
     /// Creates an instance with specific backends.
-    #[cfg(not(target_family = "wasm"))]
     fn instance_with_backends(
         display: Box<dyn wgpu::wgt::WgpuHasDisplayHandle>,
         backends: wgpu::Backends,
@@ -424,7 +374,6 @@ impl WgpuContext {
     ///
     /// `surface` must have been created from `instance`: wgpu resolves capabilities against
     /// the surface's own registry, so an adapter from another instance is an invalid id.
-    #[cfg(not(target_family = "wasm"))]
     async fn select_adapter_and_device(
         instance: &wgpu::Instance,
         device_id_filter: Option<u32>,
@@ -567,7 +516,6 @@ impl WgpuContext {
 
     /// Try to use an adapter with a surface by creating a device and testing configuration.
     /// Returns the device and queue if successful, allowing them to be reused.
-    #[cfg(not(target_family = "wasm"))]
     async fn try_adapter_with_surface(
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'_>,
@@ -664,7 +612,6 @@ impl WgpuContext {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
 

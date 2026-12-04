@@ -282,3 +282,13 @@ impl AppContext for HeadlessAppContext {
         app.read_global(callback)
     }
 }
+
+impl crate::AppContextExt for HeadlessAppContext {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(&mut self.app.borrow_mut())
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        self.app.global_entities_snapshot()
+    }
+}

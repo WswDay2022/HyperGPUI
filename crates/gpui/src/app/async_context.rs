@@ -141,6 +141,16 @@ impl AppContext for AsyncApp {
     }
 }
 
+impl crate::AppContextExt for AsyncApp {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(&mut self.app().borrow_mut())
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        self.app().global_entities_snapshot()
+    }
+}
+
 impl AsyncApp {
     /// Schedules all windows in the application to be redrawn.
     pub fn refresh(&self) {
@@ -480,6 +490,16 @@ impl AppContext for AsyncWindowContext {
         G: Global,
     {
         self.app.read_global(callback)
+    }
+}
+
+impl crate::AppContextExt for AsyncWindowContext {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        crate::AppContextExt::with_app_mut(&mut self.app, f)
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        crate::AppContextExt::global_entities(&self.app)
     }
 }
 

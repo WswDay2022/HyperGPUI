@@ -33,7 +33,6 @@
             "rustfmt"
             "clippy"
           ])
-          fenix.packages.${system}.targets.wasm32-unknown-unknown.latest.rust-std
         ];
 
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
@@ -108,7 +107,7 @@
 
         devShells.default = pkgs.mkShell {
           # Provide rustup's cargo/rustc proxy (so `cargo +toolchain` works for
-          # the MSRV and WASM-atomics CI checks) plus all the native build deps.
+          # the MSRV check) plus all the native build dependencies.
           packages = [
             pkgs.rustup
             pkgs.cargo-machete

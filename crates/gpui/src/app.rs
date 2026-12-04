@@ -115,6 +115,14 @@ impl AppCell {
         }
         Ok(AppRefMut(self.app.try_borrow_mut()?))
     }
+
+    pub(crate) fn global_entities_snapshot<T: 'static>(&self) -> std::vec::IntoIter<Entity<T>> {
+        // Collect while the cell is borrowed, but never hold the borrow in the iterator.
+        self.borrow()
+            .global_entities()
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
 }
 
 #[doc(hidden)]
@@ -198,7 +206,19 @@ impl Application {
         this
     }
 
+    /// Build each new window's accessibility tree even when no assistive
+    /// technology is connected. Useful for automation and inspection.
+    ///
+    /// This does not enable diagnostic snapshots in default Release builds.
+    /// [`Application::new_inaccessible`] takes precedence.
+    pub fn with_accessibility_forced(self) -> Self {
+        self.0.borrow_mut().accessibility_forced = true;
+        self
+    }
+
     /// Assigns the source of assets for the application.
+    /// Pass an [`AssetRegistry`](crate::AssetRegistry) to register assets directly,
+    /// optionally over an existing source.
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
         let mut context_lock = self.0.borrow_mut();
         let asset_source = Arc::new(asset_source);
@@ -790,6 +810,8 @@ pub struct App {
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
+    /// Whether new windows build accessibility trees without an assistive client.
+    pub(crate) accessibility_forced: bool,
     flushing_effects: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
@@ -887,6 +909,7 @@ impl App {
                 reduce_motion: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
+                accessibility_forced: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,

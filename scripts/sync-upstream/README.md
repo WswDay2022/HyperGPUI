@@ -53,7 +53,10 @@ identical paths here. The script uses a **vendor-branch 3-way merge** (a general
 ### Tracked crates (fork dir ← upstream dir)
 
 Synced 1:1 (same path): `gpui`, `gpui_linux`, `gpui_macos`, `gpui_macros`, `gpui_platform`,
-`gpui_shared_string`, `gpui_tokio`, `gpui_web`, `gpui_wgpu`, `gpui_windows`.
+`gpui_shared_string`, `gpui_tokio`, `gpui_wgpu`, `gpui_windows`.
+
+Do not reintroduce the upstream browser backend or browser-only paths in shared crates. Native WGPU
+rendering and desktop WebView integrations are outside that exclusion.
 
 Synced with **path remapping** — vendored + renamed by the fork (PR #91 removed the git sources):
 `gpui_collections`←`collections`, `gpui_sum_tree`←`sum_tree`, `gpui_refineable`←`refineable`,

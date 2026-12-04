@@ -1,13 +1,14 @@
 use crate::{
-    AnyElement, App, Bounds, Element, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Window,
+    AnyElement, App, Bounds, ContentMask, Element, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Window,
 };
 
 /// Builds a `Deferred` element, which delays the layout and paint of its child.
 pub fn deferred(child: impl IntoElement) -> Deferred {
     Deferred {
         child: Some(child.into_any_element()),
-        priority: 0,
+        priority: DeferredPriority::Value(0),
+        content_mask: None,
         ignore_mask: false,
     }
 }
@@ -16,22 +17,63 @@ pub fn deferred(child: impl IntoElement) -> Deferred {
 /// its ancestors, while keeping its layout as part of the current element tree.
 pub struct Deferred {
     child: Option<AnyElement>,
-    priority: usize,
+    priority: DeferredPriority,
+    content_mask: Option<ContentMask<Pixels>>,
     ignore_mask: bool,
 }
 
+/// How a deferred element's priority is determined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeferredPriority {
+    /// One higher than the enclosing deferred draw, saturating at `usize::MAX`.
+    /// Without an enclosing deferred draw, the priority is one.
+    Auto,
+    /// An explicit priority, independent of any enclosing deferred draw.
+    Value(usize),
+}
+
+impl From<usize> for DeferredPriority {
+    fn from(priority: usize) -> Self {
+        Self::Value(priority)
+    }
+}
+
+impl DeferredPriority {
+    pub(crate) fn resolve(self, parent_priority: usize) -> usize {
+        match self {
+            Self::Auto => parent_priority.saturating_add(1),
+            Self::Value(priority) => priority,
+        }
+    }
+}
+
 impl Deferred {
-    /// Sets the `priority` value of the `deferred` element, which
-    /// determines the drawing order relative to other deferred elements,
-    /// with higher values being drawn on top.
-    pub fn with_priority(mut self, priority: usize) -> Self {
-        self.priority = priority;
+    /// Sets an explicit priority; higher values are drawn above lower ones.
+    pub fn with_priority(self, priority: usize) -> Self {
+        self.priority(priority)
+    }
+
+    /// Sets this deferred element's priority relative to other deferred draws.
+    pub fn priority(mut self, priority: impl Into<DeferredPriority>) -> Self {
+        self.priority = priority.into();
+        self
+    }
+
+    /// Draws one priority higher than the enclosing deferred draw, or at priority one at the root.
+    pub fn priority_auto(self) -> Self {
+        self.priority(DeferredPriority::Auto)
+    }
+
+    /// Restricts the element to an additional window-coordinate mask during prepaint and paint.
+    /// The mask still applies when ancestor clips are bypassed with [`Self::ignore_mask`].
+    pub fn content_mask(mut self, mask: ContentMask<Pixels>) -> Self {
+        self.content_mask = Some(mask);
         self
     }
 
     /// Lets this deferred element paint and receive pointer events outside ancestor clips.
     ///
-    /// The window's viewport clipping and clips inside the deferred element still apply.
+    /// The viewport, an explicit [`Self::content_mask`], and clips inside the element still apply.
     pub fn ignore_mask(mut self) -> Self {
         self.ignore_mask = true;
         self
@@ -72,11 +114,13 @@ impl Element for Deferred {
     ) {
         let child = self.child.take().unwrap();
         let element_offset = window.element_offset();
-        if self.ignore_mask {
-            window.defer_draw_ignoring_context_mask(child, element_offset, self.priority)
-        } else {
-            window.defer_draw(child, element_offset, self.priority, None)
-        }
+        window.defer_draw_with_options(
+            child,
+            element_offset,
+            self.priority,
+            self.content_mask,
+            self.ignore_mask,
+        );
     }
 
     fn paint(
@@ -100,15 +144,6 @@ impl IntoElement for Deferred {
     }
 }
 
-impl Deferred {
-    /// Sets a priority for the element. A higher priority conceptually means painting the element
-    /// on top of deferred draws with a lower priority (i.e. closer to the viewer).
-    pub fn priority(mut self, priority: usize) -> Self {
-        self.priority = priority;
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -124,6 +159,7 @@ mod tests {
         const POPUP: u32 = 0x336699;
         struct ClipProbe {
             escape: bool,
+            explicit: bool,
             clicks: Rc<Cell<usize>>,
         }
         impl Render for ClipProbe {
@@ -139,23 +175,42 @@ mod tests {
                         .background(crate::rgb(POPUP))
                         .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
                 );
+                let popup = if self.explicit {
+                    popup.content_mask(crate::ContentMask {
+                        bounds: crate::Bounds {
+                            origin: point(px(85.), px(10.)),
+                            size: size(px(30.), px(50.)),
+                        },
+                        corner_radii: Default::default(),
+                        fade_out: Default::default(),
+                    })
+                } else {
+                    popup
+                };
                 div().relative().size(px(100.)).overflow_hidden().child(
                     if self.escape { popup.ignore_mask() } else { popup },
                 )
             }
         }
 
-        for (escape, clip_right, expected_clicks) in [(false, 100., 1), (true, 120., 2)] {
+        for (escape, explicit, clip_right, expected_clicks) in [
+            (false, false, 100., 2),
+            (true, false, 120., 4),
+            (false, true, 100., 1),
+            (true, true, 115., 2),
+        ] {
             let clicks = Rc::new(Cell::new(0));
             let view_clicks = clicks.clone();
             let window = cx.open_window(size(px(120.), px(120.)), move |_, _| ClipProbe {
                 escape,
+                explicit,
                 clicks: view_clicks,
             });
             let mut visual = VisualTestContext::from_window(window.into(), cx);
             visual.run_until_parked();
-            visual.simulate_click(point(px(90.), px(25.)), Modifiers::default());
-            visual.simulate_click(point(px(110.), px(25.)), Modifiers::default());
+            for x in [82., 90., 110., 119.] {
+                visual.simulate_click(point(px(x), px(25.)), Modifiers::default());
+            }
             let right = visual.update(|window, _| {
                 let solid = crate::Background::from(crate::rgb(POPUP)).solid;
                 let popup = window
@@ -170,7 +225,7 @@ mod tests {
             assert_eq!(
                 (right, clicks.get()),
                 (clip_right, expected_clicks),
-                "escape={escape}"
+                "escape={escape}, explicit={explicit}"
             );
         }
     }
@@ -323,6 +378,70 @@ mod tests {
     /// A stand-in for a dock panel hosting a popover (deferred draw) whose
     /// content opens another popover (a deferred draw created while
     /// prepainting the first one's content).
+    #[hgpui::test]
+    fn auto_priority_is_recomputed_when_cached_deferred_content_replays(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        const MENU: u32 = 0x225588;
+        const SIBLING: u32 = 0x884411;
+
+        struct CachedMenu(Rc<Cell<usize>>);
+        impl Render for CachedMenu {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                deferred(div().size_full().background(crate::rgb(MENU))).priority_auto()
+            }
+        }
+
+        struct Root {
+            priority: usize,
+            menu: Entity<CachedMenu>,
+        }
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        deferred(div().absolute().size(px(32.)).background(crate::rgb(SIBLING)))
+                            .with_priority(5),
+                    )
+                    .child(
+                        deferred(div().absolute().size(px(32.)).child(
+                            self.menu.clone().cached(StyleRefinement::default().size_full()),
+                        ))
+                        .priority(self.priority),
+                    )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let renders_in_menu = renders.clone();
+        let handle = cx.open_window(size(px(120.), px(100.)), |_, cx| Root {
+            priority: 9,
+            menu: cx.new(|_| CachedMenu(renders_in_menu)),
+        });
+        cx.run_until_parked();
+        let order = |window: &Window, color| {
+            let color = crate::Background::from(crate::rgb(color)).solid;
+            window.rendered_frame.scene.quads.iter()
+                .find(|quad| quad.background.solid == color)
+                .expect("deferred quad missing")
+                .order
+        };
+        let initial_renders = renders.get();
+        assert!(initial_renders > 0);
+        handle.update(cx, |root, window, cx| {
+            assert!(order(window, MENU) > order(window, SIBLING));
+            root.priority = 2;
+            cx.notify();
+        }).unwrap();
+        cx.run_until_parked();
+        handle.update(cx, |_, window, _| {
+            assert_eq!(renders.get(), initial_renders, "inner view must be replayed");
+            assert!(order(window, MENU) < order(window, SIBLING));
+        }).unwrap();
+    }
+
     struct PanelView;
 
     impl Render for PanelView {

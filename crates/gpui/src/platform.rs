@@ -2114,10 +2114,6 @@ pub struct WindowOptions {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub linux_window_background: LinuxWindowBackground,
 
-    /// The background appearance of a web window.
-    #[cfg(target_family = "wasm")]
-    pub web_window_background: WebWindowBackground,
-
     /// Application identifier of the window. Can by used by desktop environments to group applications together.
     pub app_id: Option<String>,
 
@@ -2265,8 +2261,6 @@ impl Default for WindowOptions {
             windows_window_background: WindowsWindowBackground::default(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             linux_window_background: LinuxWindowBackground::default(),
-            #[cfg(target_family = "wasm")]
-            web_window_background: WebWindowBackground::default(),
             icon: None,
             app_id: None,
             window_min_size: None,
@@ -2300,15 +2294,10 @@ impl WindowOptions {
         {
             self.linux_window_background.into()
         }
-        #[cfg(target_family = "wasm")]
-        {
-            self.web_window_background.into()
-        }
         #[cfg(not(any(
             target_os = "macos",
             target_os = "windows",
             any(target_os = "linux", target_os = "freebsd"),
-            target_family = "wasm",
         )))]
         {
             WindowBackgroundAppearance::default()
@@ -2469,17 +2458,6 @@ pub enum LinuxWindowBackground {
     Blurred,
 }
 
-/// The background appearance of a web window, set through
-/// [`WindowOptions::web_window_background`]. Web windows are always opaque at
-/// the platform level.
-#[cfg(target_family = "wasm")]
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub enum WebWindowBackground {
-    /// The window background is always opaque.
-    #[default]
-    Opaque,
-}
-
 #[cfg(target_os = "macos")]
 impl From<MacosWindowBackground> for WindowBackgroundAppearance {
     fn from(background: MacosWindowBackground) -> Self {
@@ -2512,13 +2490,6 @@ impl From<LinuxWindowBackground> for WindowBackgroundAppearance {
             LinuxWindowBackground::Transparent => Self::Transparent,
             LinuxWindowBackground::Blurred => Self::Blurred,
         }
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl From<WebWindowBackground> for WindowBackgroundAppearance {
-    fn from(_background: WebWindowBackground) -> Self {
-        Self::Opaque
     }
 }
 

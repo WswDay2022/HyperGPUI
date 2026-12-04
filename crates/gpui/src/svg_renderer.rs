@@ -231,7 +231,7 @@ impl SvgRenderer {
 
         if let Some(bytes) = bytes {
             render_pixmap(bytes)
-        } else if let Some(bytes) = self.state.asset_source.load(&params.path)? {
+        } else if let Some(bytes) = self.state.asset_source.load_bytes(&params.path)? {
             render_pixmap(&bytes)
         } else {
             Ok(None)
@@ -287,7 +287,7 @@ fn load_bundled_fonts(asset_source: &dyn AssetSource, db: &mut usvg::fontdb::Dat
         "fonts/lilex/Lilex-Regular.ttf",
     ];
     for path in font_paths {
-        match asset_source.load(path) {
+        match asset_source.load_bytes(path) {
             Ok(Some(data)) => db.load_font_data(data.into_owned()),
             Ok(None) => log::warn!("Bundled font not found: {path}"),
             Err(error) => log::warn!("Failed to load bundled font {path}: {error}"),

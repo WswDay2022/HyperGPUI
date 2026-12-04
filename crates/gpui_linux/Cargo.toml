@@ -13,7 +13,8 @@ workspace = true
 path = "src/gpui_linux.rs"
 
 [features]
-default = ["wayland", "x11"]
+default = ["wayland", "x11", "image-default-formats"]
+image-default-formats = ["hgpui/image-default-formats"]
 test-support = ["hgpui/test-support"]
 wayland = [
   "bitflags",

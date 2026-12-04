@@ -5,7 +5,8 @@ monorepo (`zed-industries/zed`). Two groups:
 
 **Same relative path** (upstream dir == fork dir): `crates/gpui`, `crates/gpui_linux`,
 `crates/gpui_macos`, `crates/gpui_macros`, `crates/gpui_platform`, `crates/gpui_shared_string`,
-`crates/gpui_tokio`, `crates/gpui_web`, `crates/gpui_wgpu`, `crates/gpui_windows`.
+`crates/gpui_tokio`, `crates/gpui_wgpu`, `crates/gpui_windows`.
+Do not reintroduce the browser backend or its browser-only paths in shared crates.
 
 **Vendored + renamed** (upstream dir → fork dir), formerly pulled as `zed-industries/zed` git
 deps but now vendored in-tree by the fork:

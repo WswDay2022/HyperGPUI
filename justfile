@@ -53,37 +53,17 @@ build-windows:
     @echo "🪟 Building Windows crates..."
     cargo build -p gpui_ce_windows
 
-[doc('Build all GPUI examples')]
+[doc('Build all Hgpui examples')]
 [group('build')]
 build-examples:
     @echo "📐 Building examples..."
-    cargo build --package gpui-ce --examples
+    cargo build --package hgpui --examples
 
-[doc('Check WASM target (stable) — requires wasm32-unknown-unknown target to be installed')]
-[group('build')]
-check-wasm:
-    @echo "🕸️ Checking WASM target (stable)..."
-    cargo check --target wasm32-unknown-unknown --no-default-features -p gpui_ce_platform
-
-[doc('Check WASM target with atomics (nightly) — requires nightly + rust-src component')]
-[group('build')]
-check-wasm-atomics:
-    #!/usr/bin/env nu
-    if ((which rustup | length) == 0) {
-        print "⚠️  Skipping WASM atomics: rustup not installed (required for +nightly)"
-        exit 0
-    }
-    print "🕸️ Checking WASM target with atomics (nightly)..."
-    with-env {CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: "-C target-feature=+atomics,+bulk-memory,+mutable-globals"} {
-        cargo +nightly -Zbuild-std=std,panic_abort check --target wasm32-unknown-unknown -p gpui_ce_platform
-    }
-
-[doc('Check examples + WASM web package — requires wasm32-unknown-unknown target to be installed')]
+[doc('Check desktop examples')]
 [group('build')]
 check-examples:
     @echo "📐 Checking examples..."
-    cargo build --package gpui-ce --examples
-    cargo check --package gpui_ce_web --target wasm32-unknown-unknown
+    cargo check --package hgpui --examples
 
 
 [doc('Run all workspace unit and integration tests')]
@@ -215,21 +195,8 @@ ci:
         (run-check "cargo build" { cargo build --workspace --all-targets })
         (run-check "cargo test" { cargo test --workspace --no-fail-fast })
         (run-check "doc tests" { cargo test --workspace --doc --no-fail-fast })
-        (run-check "WASM stable" {
-            cargo check --target wasm32-unknown-unknown --no-default-features -p gpui_ce_platform
-        })
-        (if (available "rustup") {
-            run-check "WASM atomics" {
-                with-env {CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: "-C target-feature=+atomics,+bulk-memory,+mutable-globals"} {
-                    cargo +nightly -Zbuild-std=std,panic_abort check --target wasm32-unknown-unknown -p gpui_ce_platform
-                }
-            }
-        } else {
-            skip "WASM atomics" "rustup not installed (required for +nightly)"
-        })
         (run-check "check examples" {
-            cargo build --package gpui-ce --examples
-            cargo check --package gpui_ce_web --target wasm32-unknown-unknown
+            cargo check --package hgpui --examples
         })
         (if (available "typos") { run-check "typos" { typos } } else { skip "typos" "not installed" })
         (if (available "taplo") { run-check "taplo" { taplo fmt --check } } else { skip "taplo" "not installed" })
@@ -327,11 +294,6 @@ ci-test:
     }
     print "\n✅ Tests passed!"
 
-[doc('Check both WASM targets: stable and nightly atomics')]
-[group('ci')]
-ci-wasm: check-wasm check-wasm-atomics
-
-
 [doc('Clear the target directory if it exceeds a size threshold in MB')]
 [group('maintenance')]
 clear-target threshold_mb="300" target_dir="target":
@@ -427,7 +389,6 @@ publish dry="false":
         "crates/gpui_macos/Cargo.toml"
         "crates/gpui_linux/Cargo.toml"
         "crates/gpui_windows/Cargo.toml"
-        "crates/gpui_web/Cargo.toml"
         "crates/gpui_elements/Cargo.toml"
 
         "crates/gpui_platform/Cargo.toml"

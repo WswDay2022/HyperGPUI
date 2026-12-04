@@ -1109,8 +1109,6 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
- "serde",
- "termcolor",
  "unicode-width 0.2.2",
 ]
 
@@ -1160,16 +1158,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
-]
-
-[[package]]
-name = "console_error_panic_hook"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
-dependencies = [
- "cfg-if",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2343,11 +2331,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2637,7 +2623,6 @@ dependencies = [
  "foreign-types",
  "futures",
  "futures-concurrency",
- "getrandom 0.3.4",
  "hashbrown 0.17.1",
  "hdrhistogram",
  "heapless",
@@ -2649,7 +2634,6 @@ dependencies = [
  "hgpui_scheduler",
  "hgpui_shared_string",
  "hgpui_sum_tree",
- "hgpui_web",
  "http",
  "image",
  "inventory",
@@ -2693,7 +2677,6 @@ dependencies = [
  "usvg",
  "uuid",
  "waker-fn",
- "wasm-bindgen",
  "web-time",
  "which",
  "windows 0.62.2",
@@ -2864,11 +2847,9 @@ dependencies = [
 name = "hgpui_platform"
 version = "0.1.0"
 dependencies = [
- "console_error_panic_hook",
  "hgpui",
  "hgpui_linux",
  "hgpui_macos",
- "hgpui_web",
  "hgpui_windows",
 ]
 
@@ -2939,28 +2920,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hgpui_web"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "console_error_panic_hook",
- "futures",
- "hgpui",
- "hgpui_wgpu",
- "http",
- "js-sys",
- "log",
- "parking_lot",
- "raw-window-handle",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm_thread",
- "web-sys",
- "web-time",
-]
-
-[[package]]
 name = "hgpui_wgpu"
 version = "0.1.0"
 dependencies = [
@@ -2973,7 +2932,6 @@ dependencies = [
  "hgpui_collections",
  "hgpui_render",
  "itertools 0.14.0",
- "js-sys",
  "log",
  "parking_lot",
  "pollster 0.4.0",
@@ -2983,9 +2941,6 @@ dependencies = [
  "swash",
  "unicode-bidi",
  "unicode-segmentation",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
  "wgpu",
  "zed-font-kit",
 ]
@@ -6837,18 +6792,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasm_thread"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7516db7f32decdadb1c3b8deb1b7d78b9df7606c5cc2f6241737c2ab3a0258e"
-dependencies = [
- "futures",
- "js-sys",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "wayland-backend"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6987,7 +6930,6 @@ dependencies = [
  "hashbrown 0.16.1",
  "js-sys",
  "log",
- "naga 29.0.4",
  "parking_lot",
  "portable-atomic",
  "profiling",

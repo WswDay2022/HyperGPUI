@@ -19,8 +19,6 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/gpui_scheduler/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/gpui_sum_tree/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/gpui_tokio/src" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/crates/gpui_web/examples" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/crates/gpui_web/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/gpui_wgpu/benches" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/gpui_wgpu/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/gpui_windows/src" isTestSource="false" />

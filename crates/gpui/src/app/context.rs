@@ -867,6 +867,16 @@ impl<T> AppContext for Context<'_, T> {
     }
 }
 
+impl<T> crate::AppContextExt for Context<'_, T> {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(self.app)
+    }
+
+    fn global_entities<E: 'static>(&self) -> impl Iterator<Item = Entity<E>> {
+        self.app.global_entities()
+    }
+}
+
 impl<T> Borrow<App> for Context<'_, T> {
     fn borrow(&self) -> &App {
         self.app

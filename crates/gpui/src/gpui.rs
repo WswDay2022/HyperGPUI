@@ -4,6 +4,9 @@
 #![allow(clippy::collapsible_else_if)] // False positives in platform specific code
 #![allow(unused_mut)] // False positives in platform specific code
 
+#[cfg(target_family = "wasm")]
+compile_error!("Hgpui does not support running applications in browsers or building for WebAssembly.");
+
 extern crate self as hgpui;
 #[doc(hidden)]
 pub static GPUI_MANIFEST_DIR: &'static str = env!("CARGO_MANIFEST_DIR");
@@ -45,11 +48,11 @@ pub mod profiler;
     test,
     target_os = "windows",
     target_os = "linux",
-    target_family = "wasm",
     feature = "bench"
 ))]
 #[expect(missing_docs)]
 pub mod queue;
+mod resize;
 mod scene;
 mod shadow_cache;
 mod shared_uri;
@@ -123,7 +126,9 @@ pub use collections;
 pub use smallvec;
 pub use stacksafe;
 pub use hgpui_macros::{
-    AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test, ElementDelegate, SafeDeserializeJson, DiffSerializeJson
+    AppContext, DiffSerializeJson, ElementDelegate, InteractiveElement, IntoElement, ParentElement,
+    Render, SafeDeserializeJson, StatefulInteractiveElement, Styled, VisualContext, bench,
+    property_test, register_action, test,
 };
 
 /// Defines a Criterion benchmark group for benchmarks annotated with [`hgpui::bench`].
@@ -164,9 +169,10 @@ pub use lerp::*;
 pub use path_builder::*;
 pub use platform::*;
 pub use profiler::*;
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use refineable::*;
+pub use resize::ResizeRegion;
 pub use scene::*;
 pub use shared_uri::*;
 pub use spring::*;
@@ -270,6 +276,54 @@ pub trait AppContext {
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
         G: Global;
+}
+
+/// Entity notifications, events, and global entity storage for app-backed contexts.
+///
+/// Use this bound in generic code that needs these operations. It is separate from
+/// [`AppContext`] so existing contexts do not have to provide direct access to an [`App`].
+pub trait AppContextExt: AppContext {
+    /// Tell GPUI that an entity has changed and observers of it should be notified.
+    fn notify(&mut self, entity_id: EntityId) {
+        self.with_app_mut(|app| app.notify(entity_id));
+    }
+
+    /// Emit an event for the entity without borrowing or updating its state.
+    fn emit<E, Event>(&mut self, entity: &Entity<E>, event: Event)
+    where
+        E: EventEmitter<Event>,
+        Event: 'static,
+    {
+        self.with_app_mut(|app| app.emit(entity, event));
+    }
+
+    /// Retain the entity in the app until it is removed or the app is dropped.
+    fn insert_global_entity<T: 'static>(&mut self, entity: Entity<T>) {
+        self.with_app_mut(|app| app.insert_global_entity(entity));
+    }
+
+    /// Release the app's reference to the entity in global storage.
+    fn remove_global_entity<T: 'static>(&mut self, entity: &Entity<T>) {
+        self.with_app_mut(|app| app.remove_global_entity(entity));
+    }
+
+    /// Iterate over the globally stored entities of the requested type.
+    /// Contexts that borrow an app cell return a snapshot and release the cell borrow before returning.
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>>;
+
+    /// Run an operation with mutable app access without starting a separate update cycle.
+    #[doc(hidden)]
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R;
+}
+
+impl AppContextExt for App {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(self)
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        App::global_entities(self)
+    }
 }
 
 /// Returned by [Context::reserve_entity] to later be passed to [Context::insert_entity].

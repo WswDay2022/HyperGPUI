@@ -333,6 +333,24 @@ impl Interactivity {
             }));
     }
 
+    /// Resolves the cursor from the pointer position and this element's hitbox bounds.
+    /// Returning `None` opts into the ordinary cursor fallback.
+    pub fn cursor_with(
+        &mut self,
+        resolver: impl Fn(Point<Pixels>, Bounds<Pixels>) -> Option<CursorStyle> + 'static,
+    ) {
+        self.cursor_style_resolver = Some(Rc::new(resolver));
+    }
+
+    /// Observes mouse moves inside this window even outside the element's hitbox.
+    /// The callback runs in each dispatch phase that the event reaches.
+    pub fn on_mouse_move_all(
+        &mut self,
+        listener: impl Fn(&MouseMoveEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_move_listeners.push(Box::new(listener));
+    }
+
     /// Bind the given callback to the mouse exit event, during the bubble phase.
     /// The imperative API equivalent to [`InteractiveElement::on_mouse_exit`].
     ///
@@ -808,6 +826,20 @@ pub trait InteractiveElement: Sized {
     /// Retrieve the interactivity state associated with this element
     fn interactivity(&mut self) -> &mut Interactivity;
 
+    /// Disable this element's input callbacks and focus registration, and report
+    /// it as disabled to assistive technology. Descendants remain interactive.
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().disabled = disabled;
+        self
+    }
+
+    /// Apply the given style when this element is disabled. This refinement
+    /// takes precedence over the other interaction styles.
+    fn disabled_style(mut self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.interactivity().disabled_style = Some(Box::new(style(StyleRefinement::default())));
+        self
+    }
+
     /// Assign this element to a group of elements that can be styled together
     fn group(mut self, group: impl Into<SharedString>) -> Self {
         self.interactivity().group = Some(group.into());
@@ -902,6 +934,11 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Apply the given style to this element when the mouse hovers over it.
+    fn hover_style(self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.hover(style)
+    }
+
     /// Apply the given style to this element when the mouse hovers over a group member
     fn group_hover(
         mut self,
@@ -913,6 +950,15 @@ pub trait InteractiveElement: Sized {
             style: Box::new(f(StyleRefinement::default())),
         });
         self
+    }
+
+    /// Apply the given style to this element when the mouse hovers over a group member.
+    fn group_hover_style(
+        self,
+        group_name: impl Into<SharedString>,
+        style: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Self {
+        self.group_hover(group_name, style)
     }
 
     /// Bind the given callback to the mouse down event for the given mouse button.
@@ -1083,6 +1129,25 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_mouse_move(listener);
+        self
+    }
+
+    /// Resolves the cursor from the pointer position and the element's bounds.
+    fn cursor_with(
+        mut self,
+        resolver: impl Fn(Point<Pixels>, Bounds<Pixels>) -> Option<CursorStyle> + 'static,
+    ) -> Self {
+        self.interactivity().cursor_with(resolver);
+        self
+    }
+
+    /// Observes mouse moves inside this window even outside the element's hitbox.
+    /// The callback runs in each dispatch phase that the event reaches.
+    fn on_mouse_move_all(
+        mut self,
+        listener: impl Fn(&MouseMoveEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_mouse_move_all(listener);
         self
     }
 
@@ -1385,6 +1450,12 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Apply the given style when this element itself is focused.
+    /// Requires that the element is focusable; see [`InteractiveElement::track_focus`].
+    fn focus_style(self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.focus(style)
+    }
+
     /// Set the given styles to be applied when this element is inside another element that is focused.
     /// Requires that the element is focusable. Elements can be made focusable using [`InteractiveElement::track_focus`].
     fn in_focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
@@ -1393,6 +1464,12 @@ pub trait InteractiveElement: Sized {
     {
         self.interactivity().in_focus_style = Some(Box::new(f(StyleRefinement::default())));
         self
+    }
+
+    /// Apply the given style when this element is inside a focused element.
+    /// Requires that the element is focusable; see [`InteractiveElement::track_focus`].
+    fn in_focus_style(self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.in_focus(style)
     }
 
     /// Set the given styles to be applied when this element is focused via keyboard navigation.
@@ -1405,6 +1482,12 @@ pub trait InteractiveElement: Sized {
     {
         self.interactivity().focus_visible_style = Some(Box::new(f(StyleRefinement::default())));
         self
+    }
+
+    /// Apply the given style when this element is focused via keyboard navigation.
+    /// Requires that the element is focusable; see [`InteractiveElement::track_focus`].
+    fn focus_visible_style(self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.focus_visible(style)
     }
 }
 
@@ -1445,6 +1528,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// technology what the keymap is.
     fn aria_keyshortcuts(mut self, keyshortcuts: impl Into<SharedString>) -> Self {
         self.interactivity().aria.keyshortcuts = Some(keyshortcuts.into());
+        self
+    }
+
+    /// Hide this element and its descendants from assistive technology only.
+    /// Rendering and input are unchanged; avoid hiding focusable controls.
+    fn aria_hidden(mut self) -> Self {
+        self.interactivity().aria.hidden = true;
         self
     }
 
@@ -1500,6 +1590,14 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
+        self
+    }
+
+    /// Set the disabled semantics exposed to assistive technology without
+    /// changing input behavior. Use [`InteractiveElement::disabled`] to also
+    /// suppress input. A behaviorally disabled element is always reported disabled.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = Some(disabled);
         self
     }
 
@@ -1590,6 +1688,27 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Report this element, typically a dialog, as modal to assistive technology.
+    /// This does not change GPUI's event dispatch or keyboard focus behavior.
+    fn aria_modal(mut self, modal: bool) -> Self {
+        self.interactivity().aria.modal = Some(modal);
+        self
+    }
+
+    /// Set how urgently assistive technology should announce updates to this
+    /// live region.
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
+    /// Announce the whole live region when it changes rather than only the
+    /// changed part. Use together with [`Self::aria_live`].
+    fn aria_live_atomic(mut self, atomic: bool) -> Self {
+        self.interactivity().aria.live_atomic = Some(atomic);
+        self
+    }
+
     /// Register a handler for an accessibility action on this element.
     /// The handler is called when a screen reader requests the given action.
     ///
@@ -1660,6 +1779,11 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Apply the given style when this element is active.
+    fn active_style(self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.active(style)
+    }
+
     /// Set the given styles to be applied when this element's group is active.
     fn group_active(
         mut self,
@@ -1674,6 +1798,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
             style: Box::new(f(StyleRefinement::default())),
         });
         self
+    }
+
+    /// Apply the given style when this element's group is active.
+    fn group_active_style(
+        self,
+        group_name: impl Into<SharedString>,
+        style: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Self {
+        self.group_active(group_name, style)
     }
 
     /// Bind the given callback to click events of this element.
@@ -2073,6 +2206,10 @@ impl Element for Div {
             .filter(|role| *role != accesskit::Role::GenericContainer)
     }
 
+    fn is_a11y_hidden(&self) -> bool {
+        self.interactivity.aria.hidden
+    }
+
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
         self.interactivity.write_a11y_info(node);
     }
@@ -2277,6 +2414,11 @@ pub(crate) struct AriaProperties {
     pub(crate) label: Option<SharedString>,
     pub(crate) description: Option<SharedString>,
     pub(crate) keyshortcuts: Option<SharedString>,
+    pub(crate) hidden: bool,
+    pub(crate) disabled: Option<bool>,
+    pub(crate) modal: Option<bool>,
+    pub(crate) live: Option<accesskit::Live>,
+    pub(crate) live_atomic: Option<bool>,
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
@@ -2300,6 +2442,7 @@ pub(crate) struct AriaProperties {
 // A static value avoids a heap allocation or a once-lock on absent metadata reads.
 static EMPTY_ARIA_PROPERTIES: AriaProperties = AriaProperties {
     label: None, description: None, keyshortcuts: None,
+    hidden: false, disabled: None, modal: None, live: None, live_atomic: None,
     selected: None, expanded: None, toggled: None,
     numeric_value: None, min_numeric_value: None, max_numeric_value: None,
     numeric_value_step: None, value: None, placeholder: None,
@@ -2340,6 +2483,7 @@ pub struct Interactivity {
     pub(crate) content_size: Size<Pixels>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
+    pub(crate) disabled: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
@@ -2352,6 +2496,7 @@ pub struct Interactivity {
     /// by focus, active, etc.
     pub base_style: Box<StyleRefinement>,
     pub(crate) style_transitions: Option<Box<StyleTransitions>>,
+    pub(crate) disabled_style: Option<Box<StyleRefinement>>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) focus_visible_style: Option<Box<StyleRefinement>>,
@@ -2403,6 +2548,7 @@ pub struct Interactivity {
     pub(crate) hover_listeners: ListenerList<HoverListener>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    pub(crate) cursor_style_resolver: Option<Rc<dyn Fn(Point<Pixels>, Bounds<Pixels>) -> Option<CursorStyle>>>,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2490,7 +2636,7 @@ impl Interactivity {
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
                 if let Some(element_state) = element_state.as_ref()
-                    && cx.has_active_drag()
+                    && (self.disabled || cx.has_active_drag())
                 {
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
                         *pending_mouse_down.borrow_mut() = None;
@@ -2498,13 +2644,22 @@ impl Interactivity {
                     if let Some(clicked_state) = element_state.clicked_state.as_ref() {
                         *clicked_state.borrow_mut() = ElementClickedState::default();
                     }
+                    if self.disabled {
+                        if let Some(pending_keyboard_down) = &element_state.pending_keyboard_down {
+                            *pending_keyboard_down.borrow_mut() = None;
+                        }
+                        if let Some(hover_listener_state) = &element_state.hover_listener_state {
+                            *hover_listener_state.borrow_mut() = false;
+                        }
+                    }
                 }
 
                 // Ensure we store a focus handle in our element state if we're focusable.
                 // If there's an explicit focus handle we're tracking, use that. Otherwise
                 // create a new handle and store it in the element state, which lives for as
                 // as frames contain an element with this id.
-                if self.focusable
+                if !self.disabled
+                    && self.focusable
                     && self.tracked_focus_handle.is_none()
                     && let Some(element_state) = element_state.as_mut()
                 {
@@ -2598,10 +2753,16 @@ impl Interactivity {
             },
         );
 
-        if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
+        if window.a11y.is_active() && self.disabled && !window.a11y.hidden_subtree {
+            if let Some(global_id) = global_id {
+                window.a11y.blocked_action_nodes.insert(global_id.accesskit_node_id());
+            }
+        }
+
+        if !self.disabled && let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
-            if window.a11y.is_active() {
+            if window.a11y.is_active() && !window.a11y.hidden_subtree {
                 if let Some(global_id) = global_id {
                     let node_id = global_id.accesskit_node_id();
                     window.a11y.set_focusable(node_id, focus_handle.id);
@@ -2619,7 +2780,11 @@ impl Interactivity {
             }
         }
 
-        if self.report_active_descendant_focus && window.a11y.is_active() {
+        if self.report_active_descendant_focus
+            && !self.disabled
+            && window.a11y.is_active()
+            && !window.a11y.hidden_subtree
+        {
             if let Some(global_id) = global_id {
                 window
                     .a11y
@@ -2686,6 +2851,7 @@ impl Interactivity {
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
+            || self.cursor_style_resolver.is_some()
             || self.group.is_some()
             || self.scroll_offset.is_some()
             || self.tracked_focus_handle.is_some()
@@ -2873,7 +3039,9 @@ impl Interactivity {
                                         // sibling groups every container would then sort ahead of
                                         // every item, and `focus_next` from a container would jump
                                         // to the first item in the whole window instead of its own.
-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
+                                        if !self.disabled
+                                            && let Some(focus_handle) = &self.tracked_focus_handle
+                                        {
                                             window.next_frame.tab_stops.insert(focus_handle);
                                         }
                                         if let Some(hitbox) = hitbox {
@@ -2890,34 +3058,44 @@ impl Interactivity {
                                                 if let Some(mouse_cursor) = style.mouse_cursor {
                                                     window.set_cursor_style(mouse_cursor, hitbox);
                                                 }
+                                                if let Some(resolve) = &self.cursor_style_resolver {
+                                                    let resolve = Rc::clone(resolve);
+                                                    let bounds = hitbox.bounds;
+                                                    window.set_cursor_style_with(hitbox, move |position| resolve(position, bounds));
+                                                }
                                             }
 
                                             if let Some(group) = self.group.clone() {
                                                 GroupHitboxes::push(group, hitbox.id, cx);
                                             }
 
-                                            if let Some(area) = self.window_control {
+                                            if !self.disabled && let Some(area) = self.window_control {
                                                 window.insert_window_control_hitbox(
                                                     area,
                                                     hitbox.clone(),
                                                 );
                                             }
 
-                                            self.paint_mouse_listeners(
-                                                hitbox,
-                                                element_state.as_mut(),
-                                                window,
-                                                cx,
-                                            );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
+                                            if !self.disabled {
+                                                self.paint_mouse_listeners(
+                                                    hitbox,
+                                                    element_state.as_mut(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                self.paint_scroll_listener(hitbox, &style, window, cx);
+                                            }
                                         }
 
-                                        self.paint_keyboard_listeners(window, cx);
+                                        if !self.disabled {
+                                            self.paint_keyboard_listeners(window, cx);
 
-                                        if window.a11y.is_active() {
-                                            if let Some(global_id) = global_id {
-                                                if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
+                                            if window.a11y.is_active()
+                                                && !self.a11y_action_listeners.is_empty()
+                                                && let Some(global_id) = global_id
+                                            {
+                                                let node_id = global_id.accesskit_node_id();
+                                                if window.a11y.can_dispatch_to(node_id) {
                                                     for (action, listener) in
                                                         self.a11y_action_listeners.drain(..)
                                                     {
@@ -3764,7 +3942,7 @@ impl Interactivity {
             }
         }
 
-        if let Some(hitbox) = hitbox {
+        if !self.disabled && let Some(hitbox) = hitbox {
             if let Some(drag) = cx.active_drag.take() {
                 let drag_state_type = drag.value.as_ref().type_id();
                 let can_drop_without_listener = self
@@ -3831,6 +4009,10 @@ impl Interactivity {
             {
                 style.refine(active_style)
             }
+        }
+
+        if self.disabled && let Some(disabled_style) = &self.disabled_style {
+            style.refine(disabled_style);
         }
 
         if let Some(element_state) = element_state {
@@ -3918,6 +4100,34 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
+        if let Some(disabled) = self.aria.disabled {
+            if disabled {
+                node.set_disabled();
+            } else {
+                node.clear_disabled();
+            }
+        }
+        if let Some(modal) = self.aria.modal {
+            if modal {
+                node.set_modal();
+            } else {
+                node.clear_modal();
+            }
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
+        if let Some(atomic) = self.aria.live_atomic {
+            if atomic {
+                node.set_live_atomic();
+            } else {
+                node.clear_live_atomic();
+            }
+        }
+        }
+        if self.disabled {
+            node.set_disabled();
+            return;
         }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
@@ -4060,6 +4270,10 @@ where
 
     fn a11y_role(&self) -> Option<accesskit::Role> {
         self.element.a11y_role()
+    }
+
+    fn is_a11y_hidden(&self) -> bool {
+        self.element.is_a11y_hidden()
     }
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
@@ -4405,6 +4619,37 @@ mod tests {
     use crate::{AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, TestAppContext, canvas};
     use std::cell::Cell;
 
+    #[test]
+    fn style_aliases_configure_existing_interactivity_styles() {
+        let mut element = div()
+            .hover_style(|style| style.opacity(0.1))
+            .group_hover_style("hover", |style| style.opacity(0.2))
+            .focus_style(|style| style.opacity(0.3))
+            .in_focus_style(|style| style.opacity(0.4))
+            .focus_visible_style(|style| style.opacity(0.5))
+            .id("style-aliases")
+            .active_style(|style| style.opacity(0.6))
+            .group_active_style("active", |style| style.opacity(0.7));
+        let state = element.interactivity();
+        for (style, opacity) in [
+            (&state.hover_style, 0.1),
+            (&state.focus_style, 0.3),
+            (&state.in_focus_style, 0.4),
+            (&state.focus_visible_style, 0.5),
+            (&state.active_style, 0.6),
+        ] {
+            assert_eq!(style.as_ref().unwrap().opacity, Some(opacity));
+        }
+        for (style, name, opacity) in [
+            (&state.group_hover_style, "hover", 0.2),
+            (&state.group_active_style, "active", 0.7),
+        ] {
+            let style = style.as_ref().unwrap();
+            assert_eq!(style.group.as_ref(), name);
+            assert_eq!(style.style.opacity, Some(opacity));
+        }
+    }
+
     #[hgpui::test]
     fn core_component_plain_style_does_not_allocate_clicked_state(cx: &mut TestAppContext) {
         eprintln!("core footprint: Div={} Interactivity={} Aria={} StyleRefinement={} Style={} AnimatedDiv={} Canvas={} Text={} StyledText={} InteractiveText={} Svg={} Img={} List={} UniformList={} Anchored={} ContainerQuery={} Measurer={} Surface={}",
@@ -4599,6 +4844,38 @@ mod tests {
                     ),
             )
         }
+    }
+
+    #[hgpui::test]
+    fn mouse_move_all_observes_both_phases_without_hover(cx: &mut TestAppContext) {
+        struct Probe {
+            hits: Rc<Cell<usize>>,
+            phases: Rc<RefCell<Vec<DispatchPhase>>>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hits = self.hits.clone();
+                let phases = self.phases.clone();
+                div().size_full().child(
+                    div().size(px(24.))
+                        .on_mouse_move(move |_, _, _| hits.set(hits.get() + 1))
+                        .on_mouse_move_all(move |_, phase, _, _, _| phases.borrow_mut().push(phase)),
+                )
+            }
+        }
+
+        let hits = Rc::new(Cell::new(0));
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let (hits, phases) = (hits.clone(), phases.clone());
+            move |_, _| Probe { hits, phases }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(point(px(80.), px(80.)), cx);
+        }).unwrap();
+        assert_eq!(hits.get(), 0);
+        assert_eq!(&*phases.borrow(), &[DispatchPhase::Capture, DispatchPhase::Bubble]);
     }
 
     #[hgpui::test]

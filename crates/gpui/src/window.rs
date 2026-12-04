@@ -70,9 +70,10 @@ mod prompts;
 use self::element_state::{ElementStateKey, ElementStates};
 
 pub use a11y::A11ySubtreeBuilder;
+mod hit_test;
+pub use hit_test::{HitTest, HitTestEntry, HitboxDetails};
 
 use self::a11y::A11y;
-#[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
@@ -718,12 +719,35 @@ pub(crate) type AnyMouseListener =
 
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
-    pub(crate) hitbox_id: Option<HitboxId>,
-    pub(crate) style: CursorStyle,
+    hitbox_id: Option<HitboxId>,
+    style: CursorSource,
+}
+
+#[derive(Clone)]
+enum CursorSource {
+    Fixed(CursorStyle),
+    Dynamic(Rc<dyn Fn(Point<Pixels>) -> Option<CursorStyle>>),
+}
+
+impl CursorSource {
+    fn resolve(&self, window: &Window) -> Option<CursorStyle> {
+        match self {
+            Self::Fixed(style) => Some(*style),
+            Self::Dynamic(resolve) if !window.pointer_exited => {
+                let position = window.mouse_position();
+                if Bounds::new(Point::default(), window.viewport_size).contains(&position) {
+                    resolve(position)
+                } else {
+                    None
+                }
+            }
+            Self::Dynamic(_) => None,
+        }
+    }
 }
 
 #[derive(Default, Eq, PartialEq)]
-pub(crate) struct HitTest {
+pub(crate) struct HitPath {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
 }
@@ -938,7 +962,9 @@ pub enum HitboxBehavior {
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
+    priority_mode: crate::DeferredPriority,
     parent_node: DispatchNodeId,
+    a11y_hidden_subtree: bool,
     element_id_stack: SmallVec<[ElementId; 32]>,
     text_style_stack: Vec<TextStyleRefinement>,
     clip: DeferredClip,
@@ -971,10 +997,12 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
+    hitbox_details: FxHashMap<HitboxId, Rc<HitboxDetails>>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
+    has_dynamic_cursor: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1015,10 +1043,12 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
+            hitbox_details: FxHashMap::default(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
             cursor_styles: Vec::new(),
+            has_dynamic_cursor: false,
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1040,7 +1070,9 @@ impl Frame {
         self.scene.clear();
         self.input_handlers.clear();
         self.cursor_styles.clear();
+        self.has_dynamic_cursor = false;
         self.hitboxes.clear();
+        self.hitbox_details.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1063,22 +1095,39 @@ impl Frame {
             .iter()
             .rev()
             .fold_while(None, |style, request| match request.hitbox_id {
-                None => Done(Some(request.style)),
+                None => match request.style.resolve(window) {
+                    Some(style) => Done(Some(style)),
+                    None => Continue(style),
+                },
                 Some(hitbox_id) => Continue(style.or_else(|| {
                     hitbox_id
                         .is_hovered_ignoring_last_input(window)
-                        .then_some(request.style)
+                        .then(|| request.style.resolve(window))
+                        .flatten()
                 })),
             })
             .into_inner()
     }
 
-    pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+    pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitPath {
+        if self.hitbox_details.is_empty() {
+            self.hit_path(position, |_| true)
+        } else {
+            self.hit_path(position, |id| {
+                self.hitbox_details.get(&id).is_none_or(|details| {
+                    details.fragments.is_empty()
+                        || details.fragments.iter().any(|fragment| fragment.contains(&position))
+                })
+            })
+        }
+    }
+
+    fn hit_path(&self, position: Point<Pixels>, inside_fragment: impl Fn(HitboxId) -> bool) -> HitPath {
         let mut set_hover_hitbox_count = false;
-        let mut hit_test = HitTest::default();
+        let mut hit_test = HitPath::default();
         for hitbox in self.hitboxes.iter().rev() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if bounds.contains(&position) && inside_fragment(hitbox.id) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1145,6 +1194,7 @@ pub struct Window {
     /// Bounds of the parent `Div` currently prepainting this element as one of its children.
     /// Inset transitions use these bounds to resolve `auto` from the child's rendered position.
     style_transition_containing_bounds: Option<Bounds<Pixels>>,
+    deferred_parent_priority: usize,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     /// Raw (unintersected) masks of every active clip scope, outermost first. The intersected
@@ -1166,7 +1216,8 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
-    mouse_hit_test: HitTest,
+    pointer_exited: bool,
+    mouse_hit_test: HitPath,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1516,7 +1567,6 @@ impl Window {
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
 
-        #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
             if let Some(title) = &initial_window_title {
@@ -1794,6 +1844,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
+                        window.pointer_exited = !active;
                         window.refresh();
                     })
                     .log_err();
@@ -1902,6 +1953,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             style_transition_containing_bounds: None,
+            deferred_parent_priority: 0,
             content_mask_stack: Vec::new(),
             raw_content_mask_stack: Vec::new(),
             mask_chain_stack: Vec::new(),
@@ -1917,7 +1969,8 @@ impl Window {
             focus_lost_listeners: SubscriberSet::new(),
             default_prevented: true,
             mouse_position,
-            mouse_hit_test: HitTest::default(),
+            pointer_exited: false,
+            mouse_hit_test: HitPath::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -1950,6 +2003,7 @@ impl Window {
             a11y: A11y::new(
                 a11y_active_flag,
                 accessibility_force_disabled,
+                cx.accessibility_forced,
                 initial_window_title,
             ),
         })
@@ -3210,6 +3264,7 @@ impl Window {
 
     fn draw_roots(&mut self, cx: &mut App) {
         self.invalidator.set_phase(DrawPhase::Prepaint);
+        self.deferred_parent_priority = 0;
 
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
@@ -3372,6 +3427,10 @@ impl Window {
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
+                let priority = self.next_frame.deferred_draws[deferred_draw_ix].priority;
+                self.deferred_parent_priority = priority;
+                self.a11y.hidden_subtree =
+                    self.next_frame.deferred_draws[deferred_draw_ix].a11y_hidden_subtree;
                 if let Some(mut element) = element {
                     self.with_rendered_view(current_view, |window| {
                         // Re-prepaint under the composite transform captured at defer time, so
@@ -3391,6 +3450,8 @@ impl Window {
                 } else {
                     self.reuse_prepaint(prepaint_range);
                 }
+                self.a11y.hidden_subtree = false;
+                self.deferred_parent_priority = 0;
                 let prepaint_end = self.prepaint_index();
                 let draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                 draw.clip = clip;
@@ -3468,11 +3529,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
-        self.next_frame.hitboxes.extend(
-            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
-                .iter()
-                .cloned(),
-        );
+        let hitboxes = &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
+        self.next_frame.hitboxes.extend_from_slice(hitboxes);
+        if !self.rendered_frame.hitbox_details.is_empty() {
+            for hitbox in hitboxes {
+                if let Some(details) = self.rendered_frame.hitbox_details.get(&hitbox.id) {
+                    self.next_frame.hitbox_details.insert(hitbox.id, details.clone());
+                }
+            }
+        }
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
                 ..range.end.accessed_element_states_index]
@@ -3492,6 +3557,7 @@ impl Window {
             self.next_frame.focus = self.focus;
         }
 
+        let parent_priority = self.deferred_parent_priority;
         self.next_frame.deferred_draws.extend(
             self.rendered_frame.deferred_draws
                 [range.start.deferred_draws_index..range.end.deferred_draws_index]
@@ -3499,12 +3565,15 @@ impl Window {
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
+                    a11y_hidden_subtree: deferred_draw.a11y_hidden_subtree,
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     clip: deferred_draw.clip.clone(),
                     transform: deferred_draw.transform,
                     rem_size: deferred_draw.rem_size,
-                    priority: deferred_draw.priority,
+                    // Recompute auto priority in case the enclosing draw changed during replay.
+                    priority: deferred_draw.priority_mode.resolve(parent_priority),
+                    priority_mode: deferred_draw.priority_mode,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
@@ -3526,12 +3595,13 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
-        self.next_frame.cursor_styles.extend(
-            self.rendered_frame.cursor_styles
-                [range.start.cursor_styles_index..range.end.cursor_styles_index]
-                .iter()
-                .cloned(),
-        );
+        let cursor_styles = &self.rendered_frame.cursor_styles
+            [range.start.cursor_styles_index..range.end.cursor_styles_index];
+        if self.rendered_frame.has_dynamic_cursor && !self.next_frame.has_dynamic_cursor {
+            self.next_frame.has_dynamic_cursor = cursor_styles.iter()
+                .any(|request| matches!(request.style, CursorSource::Dynamic(_)));
+        }
+        self.next_frame.cursor_styles.extend_from_slice(cursor_styles);
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
                 [range.start.input_handlers_index..range.end.input_handlers_index]
@@ -3587,7 +3657,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
-            style,
+            style: CursorSource::Fixed(style),
         });
     }
 
@@ -3599,8 +3669,36 @@ impl Window {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
-            style,
+            style: CursorSource::Fixed(style),
         })
+    }
+
+    /// Resolves a hitbox cursor from the pointer position in window coordinates.
+    /// Returning `None` allows the next cursor request to apply. Call during paint.
+    pub fn set_cursor_style_with(
+        &mut self, hitbox: &Hitbox,
+        resolve: impl Fn(Point<Pixels>) -> Option<CursorStyle> + 'static,
+    ) {
+        self.set_dynamic_cursor(Some(hitbox.id), resolve);
+    }
+
+    /// Resolves a window-wide cursor. Return `None` to defer to other cursor requests.
+    /// Call during paint; cached views retain the resolver.
+    pub fn set_window_cursor_style_with(
+        &mut self, resolve: impl Fn(Point<Pixels>) -> Option<CursorStyle> + 'static,
+    ) {
+        self.set_dynamic_cursor(None, resolve);
+    }
+
+    fn set_dynamic_cursor(
+        &mut self, hitbox_id: Option<HitboxId>,
+        resolve: impl Fn(Point<Pixels>) -> Option<CursorStyle> + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.has_dynamic_cursor = true;
+        self.next_frame.cursor_styles.push(CursorStyleRequest {
+            hitbox_id, style: CursorSource::Dynamic(Rc::new(resolve)),
+        });
     }
 
     /// Invoke the given function with the given content mask after intersecting it
@@ -3925,7 +4023,13 @@ impl Window {
         let index = self.prepaint_index();
         let result = f(self);
         if result.is_err() {
-            self.next_frame.hitboxes.truncate(index.hitboxes_index);
+            let frame = &mut self.next_frame;
+            if !frame.hitbox_details.is_empty() {
+                for hitbox in &frame.hitboxes[index.hitboxes_index..] {
+                    frame.hitbox_details.remove(&hitbox.id);
+                }
+            }
+            frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .deferred_draws
                 .truncate(index.deferred_draws_index);
@@ -4016,16 +4120,19 @@ impl Window {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.content_mask_stack
             .last()
-            .cloned()
-            .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
-                corner_radii: Corners::default(),
+            .copied()
+            .unwrap_or_else(|| self.viewport_content_mask())
+    }
 
-                fade_out: Default::default(),
-            })
+    fn viewport_content_mask(&self) -> ContentMask<Pixels> {
+        ContentMask {
+            bounds: Bounds {
+                origin: Point::default(),
+                size: self.viewport_size,
+            },
+            corner_radii: Corners::default(),
+            fade_out: Default::default(),
+        }
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
@@ -4204,44 +4311,44 @@ impl Window {
         priority: usize,
         content_mask: Option<ContentMask<Pixels>>,
     ) {
-        let mut clip = DeferredClip {
-            mask: self.content_mask_stack.last().copied(),
-            raw_masks: self.raw_content_mask_stack.clone(),
-        };
-        if let Some(mask) = content_mask {
-            clip.mask = Some(mask.intersect(&self.content_mask()));
-            clip.raw_masks.push(mask);
-        }
-        self.defer_draw_with_clip(element, absolute_offset, priority, clip);
+        self.defer_draw_with_options(element, absolute_offset, priority.into(), content_mask, false);
     }
 
-    pub(crate) fn defer_draw_ignoring_context_mask(
+    pub(crate) fn defer_draw_with_options(
         &mut self,
         element: AnyElement,
         absolute_offset: Point<Pixels>,
-        priority: usize,
-    ) {
-        self.defer_draw_with_clip(element, absolute_offset, priority, DeferredClip::default());
-    }
-
-    fn defer_draw_with_clip(
-        &mut self,
-        element: AnyElement,
-        absolute_offset: Point<Pixels>,
-        priority: usize,
-        clip: DeferredClip,
+        priority_mode: crate::DeferredPriority,
+        content_mask: Option<ContentMask<Pixels>>,
+        ignore_ancestor_clip: bool,
     ) {
         self.invalidator.debug_assert_prepaint();
+        let mut clip = if ignore_ancestor_clip {
+            DeferredClip::default()
+        } else {
+            DeferredClip {
+                mask: self.content_mask_stack.last().copied(),
+                raw_masks: self.raw_content_mask_stack.clone(),
+            }
+        };
+        if let Some(mask) = content_mask {
+            let inherited = clip.mask.unwrap_or_else(|| self.viewport_content_mask());
+            clip.mask = Some(mask.intersect(&inherited));
+            clip.raw_masks.push(mask);
+        }
+        let priority = priority_mode.resolve(self.deferred_parent_priority);
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
+            a11y_hidden_subtree: self.a11y.hidden_subtree,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             clip,
             transform: self.transform_stack.last().copied(),
             rem_size: self.rem_size(),
             priority,
+            priority_mode,
             element: Some(element),
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
@@ -5425,6 +5532,18 @@ impl Window {
         hitbox
     }
 
+    /// Inserts a hitbox with optional fragments and tags during prepaint.
+    /// Empty details are equivalent to [`Self::insert_hitbox`].
+    pub fn insert_hitbox_with_details(
+        &mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior, details: HitboxDetails,
+    ) -> Hitbox {
+        let hitbox = self.insert_hitbox(bounds, behavior);
+        if !details.fragments.is_empty() || !details.tags.is_empty() {
+            self.next_frame.hitbox_details.insert(hitbox.id, Rc::new(details));
+        }
+        hitbox
+    }
+
     /// Set a hitbox which will act as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -5862,10 +5981,31 @@ impl Window {
         }
     }
 
+    /// Borrows the evaluated mouse hit path and its frame metadata.
+    pub fn mouse_hit_test(&self) -> HitTest<'_> {
+        let frame = if self.invalidator.inner.borrow().draw_phase == DrawPhase::Paint {
+            &self.next_frame
+        } else {
+            &self.rendered_frame
+        };
+        HitTest { path: &self.mouse_hit_test, frame }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        let mut resolve_cursor = false;
+        if self.rendered_frame.has_dynamic_cursor {
+            let left = event.is::<crate::MouseExitEvent>();
+            if left || event.is::<MouseMoveEvent>() {
+                self.pointer_exited = left;
+                resolve_cursor = true;
+            }
+        }
         let hit_test = self.rendered_frame.hit_test(self.mouse_position());
         if hit_test != self.mouse_hit_test {
             self.mouse_hit_test = hit_test;
+            resolve_cursor = true;
+        }
+        if resolve_cursor {
             self.reset_cursor_style(cx);
         }
 
@@ -6799,9 +6939,8 @@ impl Window {
         self.platform_window.play_system_bell()
     }
 
-    /// Returns whether accessibility features are active for this frame,
-    /// i.e. whether assistive technology (such as a screen reader) is
-    /// connected and an accessibility tree is being built.
+    /// Returns whether an accessibility tree is being built for this frame,
+    /// either because assistive technology requested it or because it was forced.
     ///
     /// Use this to skip computing data during rendering that is only
     /// observable through the accessibility tree. When accessibility is
@@ -6811,6 +6950,21 @@ impl Window {
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     pub fn is_a11y_active(&self) -> bool {
         self.a11y.is_active()
+    }
+
+    /// Build this window's accessibility tree even without assistive technology.
+    /// Takes effect on the next frame and requests a redraw. Turning off the
+    /// override leaves the platform adapter free to activate accessibility.
+    /// [`crate::Application::new_inaccessible`] still takes precedence, and
+    /// this does not enable diagnostic snapshots in default Release builds.
+    pub fn set_a11y_forced(&mut self, forced: bool) {
+        if self.a11y.set_forced(forced) {
+            if self.invalidator.not_drawing() {
+                self.refresh();
+            } else {
+                self.on_next_frame(|window, _| window.refresh());
+            }
+        }
     }
 
     /// Debug representation of the last frame's accessibility information.
@@ -6826,6 +6980,37 @@ impl Window {
         {
             None
         }
+    }
+
+    fn a11y_snapshot(&self) -> Option<(&accesskit::TreeUpdate, u64)> {
+        #[cfg(any(debug_assertions, feature = "inspector"))]
+        {
+            self.a11y.diagnostic_snapshot()
+        }
+        #[cfg(not(any(debug_assertions, feature = "inspector")))]
+        {
+            None
+        }
+    }
+
+    /// The last accessibility tree sent to the platform. Like the JSON diagnostic,
+    /// this retains a snapshot only in debug builds or with `inspector` enabled.
+    pub fn a11y_tree(&self) -> Option<&accesskit::TreeUpdate> {
+        self.a11y_snapshot().map(|(tree, _)| tree)
+    }
+
+    /// Bounds of a node in window coordinates (logical pixels), while accessibility is active.
+    /// Uses the same bounds as native accessibility actions, even without `inspector`.
+    pub fn a11y_node_bounds(&self, node: accesskit::NodeId) -> Option<Bounds<Pixels>> {
+        if !self.is_a11y_active() {
+            return None;
+        }
+        self.a11y.node_bounds.get(&node).copied()
+    }
+
+    /// Number of captured accessibility frames, or zero when diagnostics are disabled.
+    pub fn a11y_frame_number(&self) -> u64 {
+        self.a11y_snapshot().map_or(0, |(_, frame)| frame)
     }
 
     /// Register a listener for an accessibility action on a specific node.
@@ -6846,8 +7031,31 @@ impl Window {
             .push((action, Box::new(listener)));
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    /// Dispatches an accessibility action through the same path used by native assistive technology.
+    /// An element's registered listener takes precedence over built-in action handling.
+    pub fn perform_a11y_action(
+        &mut self,
+        target: accesskit::NodeId,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+        cx: &mut App,
+    ) {
+        self.handle_a11y_action(
+            accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data,
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        if !self.a11y.can_dispatch_to(request.target_node) {
+            return;
+        }
+
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {

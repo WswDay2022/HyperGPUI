@@ -312,6 +312,10 @@ impl Element for AnimatedDiv {
             .filter(|role| *role != accesskit::Role::GenericContainer)
     }
 
+    fn is_a11y_hidden(&self) -> bool {
+        self.interactivity.aria.hidden
+    }
+
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
         self.interactivity.write_a11y_info(node);
     }

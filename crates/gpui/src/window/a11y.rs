@@ -129,6 +129,8 @@ pub(crate) struct A11y {
     ///
     /// [forcibly disabled]: crate::Application::new_inaccessible
     force_disabled: bool,
+    /// Whether to build the tree without an assistive technology client.
+    forced: bool,
     /// Whether a11y features have been requested by the system.
     ///
     /// Updated by AccessKit using callbacks provided to the adapter. Can change
@@ -146,6 +148,10 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// Whether the element being prepainted belongs to an ARIA-hidden subtree.
+    pub(crate) hidden_subtree: bool,
+    /// Hidden markers and behaviorally disabled nodes cannot run even fallback actions.
+    pub(crate) blocked_action_nodes: FxHashSet<NodeId>,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
@@ -169,12 +175,16 @@ impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
         force_disabled: bool,
+        forced: bool,
         window_title: Option<SharedString>,
     ) -> Self {
         Self {
             force_disabled,
+            forced,
             active_flag,
             active_this_frame: false,
+            hidden_subtree: false,
+            blocked_action_nodes: FxHashSet::default(),
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
@@ -213,7 +223,24 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = !self.force_disabled && self.active_flag.load(Ordering::SeqCst);
+        self.active_this_frame =
+            !self.force_disabled && (self.forced || self.active_flag.load(Ordering::SeqCst));
+    }
+
+    /// Change the override without changing the current frame's stack discipline.
+    /// Returns whether the override changed and can affect tree construction.
+    pub(crate) fn set_forced(&mut self, forced: bool) -> bool {
+        if self.force_disabled || self.forced == forced {
+            return false;
+        }
+        self.forced = forced;
+        true
+    }
+
+    pub(crate) fn can_dispatch_to(&self, node_id: NodeId) -> bool {
+        self.is_active()
+            && self.nodes.has_node(node_id)
+            && !self.blocked_action_nodes.contains(&node_id)
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -272,6 +299,8 @@ impl A11y {
 
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
+        debug_assert!(!self.hidden_subtree);
+        self.blocked_action_nodes.clear();
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
@@ -297,6 +326,11 @@ impl A11y {
         #[cfg(debug_assertions)]
         self.debug.capture_node_info(&self.nodes.node_info);
         update
+    }
+
+    #[cfg(any(debug_assertions, feature = "inspector"))]
+    pub(crate) fn diagnostic_snapshot(&self) -> Option<(&TreeUpdate, u64)> {
+        self.debug.snapshot()
     }
 
     #[cfg(any(debug_assertions, feature = "inspector"))]
@@ -648,13 +682,247 @@ mod tests {
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
 
-    #[cfg(not(target_family = "wasm"))]
+    #[hgpui::test]
+    fn forced_accessibility_is_opt_in(cx: &mut crate::TestAppContext) {
+        use crate::{Context, Window, div, prelude::*};
+
+        struct Probe;
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("probe").role(Role::Button)
+            }
+        }
+
+        let window = cx.add_window(|_, _| Probe);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!window.is_a11y_active());
+        }).unwrap();
+        assert!(cx.test_window(window.into()).0.lock().last_a11y_tree.is_none());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_a11y_forced(true);
+            window.draw(cx).clear(cx);
+            assert!(window.is_a11y_active());
+        })
+            .unwrap();
+        assert_eq!(
+            cx.test_window(window.into()).0.lock().last_a11y_tree.as_ref().unwrap().nodes.len(),
+            2
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+                window.set_a11y_forced(false);
+                window.draw(cx).clear(cx);
+                assert!(!window.is_a11y_active());
+            })
+            .unwrap();
+
+        // TestAppContext constructs the App without going through Application.
+        cx.update(|cx| cx.accessibility_forced = true);
+        let forced = cx.add_window(|_, _| Probe);
+        cx.update_window(forced.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(window.is_a11y_active());
+            })
+            .unwrap();
+
+        cx.update(|cx| cx.accessibility_force_disabled = true);
+        let inaccessible = cx.add_window(|window, _| {
+            window.set_a11y_forced(true);
+            Probe
+        });
+        cx.update_window(inaccessible.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(!window.is_a11y_active());
+            })
+            .unwrap();
+        assert!(cx.test_window(inaccessible.into()).0.lock().last_a11y_tree.is_none());
+    }
+
+    #[hgpui::test]
+    fn aria_hidden_prunes_subtree_and_preserves_visible_semantics(cx: &mut crate::TestAppContext) {
+        use crate::{Context, Window, deferred, div, prelude::*, px};
+        use accesskit::Live;
+
+        struct Probe(bool);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(
+                        div()
+                            .id("hidden-wrapper")
+                            .aria_hidden()
+                            .child(div().id("hidden-child").role(Role::Button))
+                            .child(deferred(div().id("hidden-deferred").role(Role::Button))),
+                    )
+                    .child(
+                        div()
+                            .id("dialog")
+                            .w(px(100.))
+                            .h(px(60.))
+                            .role(Role::Dialog)
+                            .aria_disabled(self.0)
+                            .aria_modal(self.0)
+                            .aria_live(Live::Polite)
+                            .aria_live_atomic(self.0),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|window, _| {
+            window.set_a11y_forced(true);
+            Probe(true)
+        });
+        let test_window = cx.test_window(window.into());
+        for flags in [true, false] {
+            window.update(cx, |probe, _, _| probe.0 = flags).unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            let state = test_window.0.lock();
+            let update = state.last_a11y_tree.as_ref().unwrap();
+            assert_eq!(update.nodes.len(), 3, "hidden descendants must not leak");
+            let (_, hidden) = update.nodes.iter().find(|(_, node)| node.is_hidden()).unwrap();
+            assert_eq!(hidden.role(), Role::GenericContainer);
+            assert!(hidden.children().is_empty());
+            let (_, dialog) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Dialog)
+                .unwrap();
+            assert_eq!(dialog.is_disabled(), flags);
+            assert_eq!(dialog.is_modal(), flags);
+            assert_eq!(dialog.live(), Some(Live::Polite));
+            assert_eq!(dialog.is_live_atomic(), flags);
+        }
+    }
+
+    #[hgpui::test]
+    fn behavioral_disabled_blocks_activation_without_changing_aria_only_input(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{
+            Context, FocusHandle, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+            MouseUpEvent, PlatformInput, Window, div, point, prelude::*, px,
+        };
+        use accesskit::Action;
+        use std::{cell::Cell, rc::Rc};
+
+        struct Probe {
+            blocked: FocusHandle,
+            aria_only: FocusHandle,
+            blocked_events: Rc<Cell<usize>>,
+            aria_only_clicks: Rc<Cell<usize>>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (clicks, mouse, key, a11y) = (
+                    self.blocked_events.clone(),
+                    self.blocked_events.clone(),
+                    self.blocked_events.clone(),
+                    self.blocked_events.clone(),
+                );
+                let aria_only_clicks = self.aria_only_clicks.clone();
+                div()
+                    .flex()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("blocked")
+                            .size(px(40.))
+                            .role(Role::Button)
+                            .aria_label("Blocked")
+                            .disabled(true)
+                            .aria_disabled(false)
+                            .track_focus(&self.blocked)
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| mouse.set(mouse.get() + 1))
+                            .on_key_down(move |_, _, _| key.set(key.get() + 1))
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                            .on_a11y_action(Action::Click, move |_, _, _| a11y.set(a11y.get() + 1)),
+                    )
+                    .child(
+                        div()
+                            .id("aria-only")
+                            .size(px(40.))
+                            .role(Role::Button)
+                            .aria_label("ARIA only")
+                            .aria_disabled(true)
+                            .disabled(false)
+                            .track_focus(&self.aria_only)
+                            .on_click(move |_, _, _| aria_only_clicks.set(aria_only_clicks.get() + 1)),
+                    )
+            }
+        }
+
+        let blocked_events = Rc::new(Cell::new(0));
+        let aria_only_clicks = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let (blocked_events, aria_only_clicks) = (blocked_events.clone(), aria_only_clicks.clone());
+            move |window, cx| {
+                window.set_a11y_forced(true);
+                Probe {
+                    blocked: cx.focus_handle().tab_stop(true),
+                    aria_only: cx.focus_handle().tab_stop(true),
+                    blocked_events,
+                    aria_only_clicks,
+                }
+            }
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        let blocked_id = {
+            let test_window = cx.test_window(window.into());
+            let state = test_window.0.lock();
+            let update = state.last_a11y_tree.as_ref().unwrap();
+            let (_, aria_only) = update.nodes.iter().find(|(_, node)| node.label() == Some("ARIA only")).unwrap();
+            assert!(aria_only.is_disabled());
+            assert!(aria_only.supports_action(Action::Click));
+            let (id, blocked) = update.nodes.iter().find(|(_, node)| node.label() == Some("Blocked")).unwrap();
+            assert!(blocked.is_disabled());
+            assert!(!blocked.supports_action(Action::Click));
+            assert!(!blocked.supports_action(Action::Focus));
+            *id
+        };
+
+        let (blocked, aria_only) = window
+            .update(cx, |probe, _, _| (probe.blocked.clone(), probe.aria_only.clone()))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+                let mouse_click = |window: &mut Window, cx: &mut crate::App, x| {
+                    let position = point(px(x), px(10.));
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left, position, modifiers: Modifiers::default(),
+                        click_count: 1, first_mouse: false,
+                    }), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left, position, modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }), cx);
+                };
+                mouse_click(window, cx, 10.);
+                window.perform_a11y_action(blocked_id, Action::Click, None, cx);
+                window.perform_a11y_action(blocked_id, Action::Focus, None, cx);
+                assert!(!blocked.is_focused(window));
+                window.focus_next(cx);
+                assert!(aria_only.is_focused(window), "tab navigation must skip the disabled control");
+                mouse_click(window, cx, 50.);
+
+                // An application can explicitly focus a handle, but the disabled
+                // element still has no keyboard dispatch node or activation listener.
+                window.focus(&blocked, cx);
+                window.draw(cx).clear(cx);
+                let keystroke = Keystroke::parse("enter").unwrap();
+                window.dispatch_keystroke(keystroke.clone(), cx);
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            })
+            .unwrap();
+        assert_eq!(blocked_events.get(), 0);
+        assert_eq!(aria_only_clicks.get(), 1);
+    }
+
     #[hgpui::test]
     fn cached_view_keeps_accessible_actions_after_parent_redraw(cx: &mut crate::TestAppContext) {
         use crate::{
             Context, Entity, FocusHandle, StyleRefinement, Window, div, prelude::*, px, size,
         };
-        use accesskit::{Action, ActionRequest, TreeId};
+        use accesskit::Action;
         use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 
         struct Button {
@@ -690,7 +958,7 @@ mod tests {
         let window = cx.open_window(size(px(160.), px(100.)), {
             let (renders, clicks, active) = (renders.clone(), clicks.clone(), active.clone());
             move |window, cx| {
-                window.a11y = A11y::new(active, false, None);
+                window.a11y = A11y::new(active, false, false, None);
                 let focus = cx.focus_handle();
                 Parent(cx.new(|_| Button { renders, clicks, focus }))
             }
@@ -734,15 +1002,7 @@ mod tests {
         window
             .update(cx, |parent, window, cx| {
                 for action in [Action::Focus, Action::Click] {
-                    window.handle_a11y_action(
-                        ActionRequest {
-                            action,
-                            target_tree: TreeId::ROOT,
-                            target_node: original_id,
-                            data: None,
-                        },
-                        cx,
-                    );
+                    window.perform_a11y_action(original_id, action, None, cx);
                 }
                 assert!(parent.0.read(cx).focus.is_focused(window));
             })
@@ -750,11 +1010,18 @@ mod tests {
         assert_eq!(clicks.get(), 1, "the same node must still route its action");
         window
             .update(cx, |_, window, _| {
+                let diagnostics = cfg!(any(debug_assertions, feature = "inspector"));
                 assert_eq!(
                     window.debug_a11y_tree_json().is_some(),
-                    cfg!(any(debug_assertions, feature = "inspector")),
+                    diagnostics,
                     "default Release must deliver the tree without retaining a debug snapshot"
                 );
+                assert_eq!(window.a11y_tree().is_some(), diagnostics);
+                assert_eq!(window.a11y_frame_number() > 0, diagnostics);
+                if let Some(tree) = window.a11y_tree() {
+                    assert!(tree.nodes.iter().any(|(id, _)| *id == original_id));
+                }
+                assert_eq!(window.a11y_node_bounds(original_id).unwrap().size, size(px(160.), px(100.)));
             })
             .unwrap();
 
@@ -838,7 +1105,7 @@ mod tests {
     }
 
     fn new_a11y() -> A11y {
-        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, false, None);
         a11y.begin_frame();
         a11y
     }

@@ -16,6 +16,7 @@ use image::{
 use scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
+    borrow::Cow,
     fs,
     io::{self, Cursor},
     ops::{Deref, DerefMut},
@@ -628,7 +629,7 @@ impl Asset for ImageAssetLoader {
         let asset_source = cx.asset_source().clone();
         async move {
             let bytes = match source.clone() {
-                Resource::Path(uri) => fs::read(uri.as_ref())?,
+                Resource::Path(uri) => Cow::Owned(fs::read(uri.as_ref())?),
                 Resource::Uri(uri) => {
                     use anyhow::Context as _;
 
@@ -646,24 +647,18 @@ impl Asset for ImageAssetLoader {
                             body: error_body,
                         });
                     }
-                    response.body
+                    Cow::Owned(response.body)
                 }
-                Resource::Embedded(path) => {
-                    let data = asset_source.load(&path).ok().flatten();
-                    if let Some(data) = data {
-                        data.to_vec()
-                    } else {
-                        return Err(ImageCacheError::Asset(
-                            format!("Embedded resource not found: {}", path).into(),
-                        ));
-                    }
-                }
+                Resource::Embedded(path) => asset_source.load_bytes(&path)?.ok_or_else(|| {
+                    ImageCacheError::Asset(format!("Embedded resource not found: {path}").into())
+                })?,
             };
+            let bytes = bytes.as_ref();
 
-            if let Ok(format) = image::guess_format(&bytes) {
+            if let Ok(format) = image::guess_format(bytes) {
                 let data = match format {
                     ImageFormat::Gif => {
-                        let decoder = GifDecoder::new(Cursor::new(&bytes))?;
+                        let decoder = GifDecoder::new(Cursor::new(bytes))?;
                         let mut frames = SmallVec::new();
 
                         for frame in decoder.into_frames() {
@@ -692,7 +687,7 @@ impl Asset for ImageAssetLoader {
                         frames
                     }
                     ImageFormat::WebP => {
-                        let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
+                        let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
                         if decoder.has_animation() {
                             let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
@@ -726,13 +721,13 @@ impl Asset for ImageAssetLoader {
                             decode_static_image_from_decoder(decoder)?
                         }
                     }
-                    _ => decode_static_image(&bytes, format)?,
+                    _ => decode_static_image(bytes, format)?,
                 };
 
                 Ok(Arc::new(RenderImage::new(data)))
             } else {
                 svg_renderer
-                    .render_single_frame(&bytes, 1.0)
+                    .render_single_frame(bytes, 1.0)
                     .map_err(Into::into)
             }
         }

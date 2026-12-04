@@ -482,3 +482,13 @@ impl AppContext for VisualTestAppContext {
         callback(app.global::<G>(), &app)
     }
 }
+
+impl crate::AppContextExt for VisualTestAppContext {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(&mut self.app.borrow_mut())
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        self.app.global_entities_snapshot()
+    }
+}

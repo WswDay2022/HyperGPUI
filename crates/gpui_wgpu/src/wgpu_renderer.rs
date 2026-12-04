@@ -12,7 +12,6 @@ use hgpui_render::filter_matrix::{
     ColorFilterMatrix, color_filter_matrix, combined_blur_radius,
 };
 use log::warn;
-#[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use hgpui_render::{PATH_TARGET_SLOTS, PathTarget, abi::PathSprite};
 use std::cell::{OnceCell, RefCell};
@@ -522,7 +521,7 @@ fn blur_uniform_buffer<'a>(
     }))
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 #[test]
 #[ignore = "real GPU resource benchmark; run this test in isolation"]
 fn filter_uniforms_allocate_only_on_first_pass() {
@@ -544,10 +543,10 @@ fn filter_uniforms_allocate_only_on_first_pass() {
 }
 
 pub struct WgpuRenderer {
-    /// Shared GPU context for device recovery coordination (unused on WASM).
+    /// Shared GPU context for device recovery coordination.
     #[allow(dead_code)]
     context: Option<GpuContext>,
-    /// Compositor GPU hint for adapter selection (unused on WASM).
+    /// Compositor GPU hint for adapter selection.
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
     /// Application-requested extra wgpu features/limits, stored for device recovery.
@@ -611,7 +610,6 @@ impl WgpuRenderer {
     /// # Safety
     /// The caller must ensure that the window handle remains valid for the lifetime
     /// of the returned renderer.
-    #[cfg(not(target_family = "wasm"))]
     pub fn new<W>(
         gpu_context: GpuContext,
         window: &W,
@@ -679,22 +677,6 @@ impl WgpuRenderer {
             extra_requirements,
             atlas,
         )
-    }
-
-    #[cfg(target_family = "wasm")]
-    pub fn new_from_canvas(
-        context: &WgpuContext,
-        canvas: &web_sys::HtmlCanvasElement,
-        config: WgpuSurfaceConfig,
-    ) -> anyhow::Result<Self> {
-        let surface = context
-            .instance
-            .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
-            .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))?;
-
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
-
-        Self::new_internal(None, context, surface, config, None, None, atlas)
     }
 
     fn new_internal(
@@ -3339,7 +3321,6 @@ impl WgpuRenderer {
     /// create the adapter and device (i.e. from the [`WgpuContext`]).  Using a
     /// different instance will cause a "Device does not exist" panic because
     /// the wgpu device is bound to its originating instance.
-    #[cfg(not(target_family = "wasm"))]
     pub fn replace_surface<W: HasWindowHandle>(
         &mut self,
         window: &W,
@@ -3417,7 +3398,6 @@ impl WgpuRenderer {
     /// This method coordinates recovery across multiple windows:
     /// - The first window to call this will recreate the shared context
     /// - Subsequent windows will adopt the already-recovered context
-    #[cfg(not(target_family = "wasm"))]
     pub fn recover<W>(&mut self, window: &W) -> anyhow::Result<()>
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
@@ -3494,7 +3474,6 @@ impl WgpuRenderer {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn create_surface(
     instance: &wgpu::Instance,
     raw_window_handle: raw_window_handle::RawWindowHandle,

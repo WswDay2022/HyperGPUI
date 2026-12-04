@@ -122,6 +122,16 @@ impl AppContext for TestAppContext {
     }
 }
 
+impl crate::AppContextExt for TestAppContext {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        f(&mut self.app.borrow_mut())
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        self.app.global_entities_snapshot()
+    }
+}
+
 impl TestAppContext {
     /// Creates a new `TestAppContext`. Usually you can rely on `#[hgpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
@@ -1071,6 +1081,16 @@ impl AppContext for VisualTestContext {
     }
 }
 
+impl crate::AppContextExt for VisualTestContext {
+    fn with_app_mut<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
+        crate::AppContextExt::with_app_mut(&mut self.cx, f)
+    }
+
+    fn global_entities<T: 'static>(&self) -> impl Iterator<Item = Entity<T>> {
+        crate::AppContextExt::global_entities(&self.cx)
+    }
+}
+
 impl VisualContext for VisualTestContext {
     type Result<T> = T;
 
@@ -1143,12 +1163,99 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        PathPromptOptions, SystemNotification, SystemNotificationAction,
-        SystemNotificationResponse, TestAppContext,
+        App, AppContext, AppContextExt, Entity, EventEmitter, PathPromptOptions,
+        SystemNotification, SystemNotificationAction, SystemNotificationResponse, TestAppContext,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    #[hgpui::test]
+    fn test_app_context_ext_entity_effects_and_storage(cx: &mut TestAppContext) {
+        struct Emitter;
+        impl EventEmitter<u32> for Emitter {}
+
+        #[derive(AppContext)]
+        struct AppBacked<'a> {
+            #[app]
+            app: &'a mut App,
+        }
+
+        // This field's DerefMut gives the original derive its App methods, but
+        // it does not implement the new opt-in trait.
+        #[derive(AppContext)]
+        struct LegacyAppBacked<'a> {
+            #[app]
+            app: crate::AppRefMut<'a>,
+        }
+
+        fn queue_effects(cx: &mut impl AppContextExt, entity: &Entity<Emitter>) {
+            cx.notify(entity.entity_id());
+            cx.notify(entity.entity_id());
+            cx.emit(entity, 42);
+        }
+
+        fn retain_twice(cx: &mut impl AppContextExt, entity: &Entity<Emitter>) {
+            cx.insert_global_entity(entity.clone());
+            cx.insert_global_entity(entity.clone());
+        }
+
+        let emitter = cx.new(|_| Emitter);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_observer, _subscription) = cx.update(|app| {
+            let notifications = seen.clone();
+            let events = seen.clone();
+            (
+                app.observe(&emitter, move |_, _| notifications.borrow_mut().push(0)),
+                app.subscribe(&emitter, move |_, event: &u32, _| {
+                    events.borrow_mut().push(*event);
+                }),
+            )
+        });
+
+        // Generic emission works while the emitting entity itself is being updated.
+        emitter.update(cx, |_, cx| {
+            queue_effects(cx, &emitter);
+            assert!(seen.borrow().is_empty());
+        });
+        assert_eq!(*seen.borrow(), [0, 42]);
+
+        let mut async_cx = cx.to_async();
+        queue_effects(&mut async_cx, &emitter);
+        assert_eq!(*seen.borrow(), [0, 42]);
+        cx.update(|app| retain_twice(&mut AppBacked { app }, &emitter));
+        {
+            let mut legacy = LegacyAppBacked {
+                app: cx.app.borrow_mut(),
+            };
+            assert!(legacy.with_window(emitter.entity_id(), |_, _| ()).is_none());
+        }
+        assert_eq!(*seen.borrow(), [0, 42, 0, 42]);
+
+        let other = cx.new(|_| ());
+        cx.insert_global_entity(other.clone());
+        let weak = emitter.downgrade();
+        drop(emitter);
+        let emitter = weak.upgrade().expect("global storage retains the entity");
+
+        // Iteration is type-filtered and releases the AppCell borrow before returning.
+        let snapshot = async_cx.global_entities::<Emitter>();
+        cx.remove_global_entity(&emitter);
+        assert_eq!(
+            snapshot
+                .map(|entity| entity.entity_id())
+                .collect::<Vec<_>>(),
+            [emitter.entity_id()]
+        );
+        assert!(cx.global_entities::<Emitter>().next().is_none());
+        assert_eq!(
+            cx.global_entities::<()>().next().unwrap().entity_id(),
+            other.entity_id()
+        );
+        drop(emitter);
+        cx.update(|_| ());
+        assert!(weak.upgrade().is_none());
+    }
 
     #[hgpui::test]
     async fn test_system_notifications_require_identity_and_replace_matching_tags(

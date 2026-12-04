@@ -2,7 +2,6 @@
 members = [
   "./crates/gpui",
   "./crates/gpui_render",
-  "./crates/gpui_web",
   "./crates/gpui_wgpu",
   "./crates/gpui_linux",
   "./crates/gpui_macos",
@@ -70,7 +69,8 @@ derive_setters = "0.1.9"
 futures = "0.3.32"
 futures-concurrency = "7.7.1"
 http = "1.3"
-image = "0.25.1"
+# Baseline codecs used by image elements, clipboard data, and PNG screenshots.
+image = { version = "0.25.1", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 inventory = "0.3.19"
 itertools = "0.14.0"
 log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }
@@ -147,10 +147,6 @@ scap = { version = "0.0.8-zed", package = "zed-scap", default-features = false }
 env_logger = "0.11"
 unicode-segmentation = "1.10"
 
-wasm-bindgen = "0.2.120"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-console_error_panic_hook = "0.1.7"
 notify-rust = "4"
 heck = "0.5"
 proc-macro2 = "1.0.93"
@@ -167,7 +163,16 @@ ashpd = { version = "0.13", default-features = false, features = [
 libc = "0.2"
 smol = "2.0"
 util = { path = "crates/gpui_zed_util", version = "0.2.2", package = "hgpui_zed_util" }
-wgpu = "29.0.3"
+# Keep WGPU's native defaults without its browser WebGPU backend.
+wgpu = { version = "29.0.3", default-features = false, features = [
+  "std",
+  "parking_lot",
+  "dx12",
+  "metal",
+  "gles",
+  "vulkan",
+  "wgsl",
+] }
 wgsl-rs = { git = "https://github.com/schell/wgsl-rs", rev = "b2de16a1b81e67d76bc265c296184f882864badb", default-features = false, features = [
   "validation",
 ] }
@@ -188,9 +193,8 @@ hgpui = { path = "./crates/gpui", version = "0.2.3", default-features = false }
 hgpui_render = { path = "./crates/gpui_render", version = "0.1.0" }
 hgpui_platform = { path = "./crates/gpui_platform", version = "0.1.0", default-features = false }
 hgpui_linux = { path = "./crates/gpui_linux", version = "0.1.0", default-features = false }
-hgpui_macos = { path = "./crates/gpui_macos", version = "0.1.0" }
-hgpui_windows = { path = "./crates/gpui_windows", version = "0.1.0" }
-hgpui_web = { path = "./crates/gpui_web", version = "0.1.0" }
+hgpui_macos = { path = "./crates/gpui_macos", version = "0.1.0", default-features = false }
+hgpui_windows = { path = "./crates/gpui_windows", version = "0.1.0", default-features = false }
 
 hgpui_wgpu = { path = "./crates/gpui_wgpu", version = "0.1.0" }
 

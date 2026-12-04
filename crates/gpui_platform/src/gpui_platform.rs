@@ -11,35 +11,11 @@ pub fn background_executor() -> hgpui::BackgroundExecutor {
 }
 
 pub fn application() -> hgpui::Application {
-    #[cfg(target_family = "wasm")]
-    {
-        let platform = Rc::new(hgpui_web::WebPlatform::new(true));
-        let http_client = std::sync::Arc::new(platform.fetch_http_client());
-        hgpui::Application::with_platform(platform).with_http_client(http_client)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     hgpui::Application::with_platform(current_platform(false))
 }
 
 pub fn headless() -> hgpui::Application {
     hgpui::Application::with_platform(current_platform(true))
-}
-
-/// Unlike `application`, this function returns a single-threaded web application.
-#[cfg(target_family = "wasm")]
-pub fn single_threaded_web() -> hgpui::Application {
-    let platform = Rc::new(hgpui_web::WebPlatform::new(false));
-    let http_client = std::sync::Arc::new(platform.fetch_http_client());
-    hgpui::Application::with_platform(platform).with_http_client(http_client)
-}
-
-/// Initializes panic hooks and logging for the web platform.
-/// Call this before running the application in a wasm_bindgen entrypoint.
-#[cfg(target_family = "wasm")]
-pub fn web_init() {
-    console_error_panic_hook::set_once();
-    hgpui_web::init_logging();
 }
 
 /// Returns the default [`Platform`] for the current OS.
@@ -60,12 +36,6 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         hgpui_linux::current_platform(headless)
-    }
-
-    #[cfg(target_family = "wasm")]
-    {
-        let _ = headless;
-        Rc::new(hgpui_web::WebPlatform::new(true))
     }
 }
 

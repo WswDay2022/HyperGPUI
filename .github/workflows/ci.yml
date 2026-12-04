@@ -139,19 +139,6 @@ jobs:
       - uses: extractions/setup-just@v2
       - run: just msrv-check
 
-  # WASM target (nightly + atomics)
-  check-wasm:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install nightly toolchain with rust-src and WASM target
-        run: rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: hustcer/setup-nu@v3
-      - uses: extractions/setup-just@v2
-      - run: just check-wasm-atomics
-
   # Linux build + test
   test-linux:
     runs-on: ubuntu-latest
@@ -218,8 +205,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig-dev
-      - name: Add WASM target
-        run: rustup target add wasm32-unknown-unknown
       - uses: hustcer/setup-nu@v3
       - uses: extractions/setup-just@v2
       - run: just check-examples
@@ -277,7 +262,6 @@ jobs:
       - lockfile
       - machete
       - msrv
-      - check-wasm
       - test-linux
       - test-mac
       - test-windows
@@ -299,7 +283,6 @@ jobs:
           check_result lockfile       ${{ needs.lockfile.result }}
           check_result machete        ${{ needs.machete.result }}
           check_result msrv           ${{ needs.msrv.result }}
-          check_result check-wasm     ${{ needs.check-wasm.result }}
           check_result test-linux     ${{ needs.test-linux.result }}
           check_result test-mac       ${{ needs.test-mac.result }}
           check_result test-windows   ${{ needs.test-windows.result }}
