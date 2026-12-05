@@ -68,9 +68,9 @@ use refineable::Refineable as _;
 use scheduler::Instant;
 
 use crate::{
-    AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, ParentElement as _, Pixels, StyleRefinement, Styled, UniformListScrollHandle,
-    Window, div, ease_out_cubic, point, progress, px, uniform_list,
+    AnyElement, App, Element, ElementId, Entity, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, ListHorizontalSizingBehavior, Overflow, ParentElement as _, Pixels, StyleRefinement,
+    Styled, UniformListScrollHandle, Window, div, ease_out_cubic, point, progress, px, uniform_list,
 };
 
 /// Wraps a row for the enter animation.
@@ -342,8 +342,8 @@ pub struct AnimatedUniformList<K, R> {
     leave: Option<LeaveStyle>,
     tracking_margin: usize,
     style: StyleRefinement,
-    /// Assembled during `request_layout`, painted again in `prepaint`/`paint`.
-    list: Option<AnyElement>,
+    /// Assembled during `request_layout`, then retained with its state through prepaint and paint.
+    list: Option<(AnyElement, Entity<ListState<K>>)>,
 }
 
 impl<K, R> Styled for AnimatedUniformList<K, R> {
@@ -379,11 +379,12 @@ where
             ListState::<K>::default()
         });
 
-        let (row_height, offset) = read_scroll(&self.scroll, self.count);
+        let last_state = state.read(cx);
+        let (row_height, viewport_height, offset) =
+            read_scroll(&self.scroll, last_state.last_measured_count);
         // An empty list has no content extent left to measure a row from, so it falls back to
-        // the height its rows had. An exit animation is still running then: the row that just
-        // went away is painted where it was, at the height it was.
-        let row_height = row_height.or_else(|| state.read(cx).last_row_height);
+        // the height its rows had while the last exit animation is still running.
+        let row_height = row_height.or(last_state.last_row_height);
 
         // Nothing to do until the list has been laid out once and told us how tall a row is.
         if let Some(row_height) = row_height.filter(|height| *height > Pixels::ZERO) {
@@ -393,7 +394,7 @@ where
                 offset,
                 top_index,
                 count: self.count,
-                viewport_height: window.viewport_size().height,
+                viewport_height,
                 key_of: self.key_of.as_ref(),
                 duration: self.duration,
                 easing: self.easing.as_ref(),
@@ -438,7 +439,7 @@ where
         let enter_style = self.enter.clone();
 
         let wrapped_rows = move |range: Range<usize>, window: &mut Window, cx: &mut App| {
-            let (row_height, _) = read_scroll(&scroll, count);
+            let (row_height, _, _) = read_scroll(&scroll, count);
             let now = Instant::now();
             let animating: Vec<(Pixels, Option<(f32, f32)>)> = match row_height
                 .filter(|height| *height > Pixels::ZERO)
@@ -487,8 +488,10 @@ where
         let mut list = uniform_list(self.id.clone(), self.count, wrapped_rows)
             .track_scroll(&self.scroll)
             .size_full();
-        // The scroll-related part of the style belongs to the element that actually scrolls
-        // (the container only carries layout).
+        // The inner list owns the scroll offset; the outer style can still supply a rounded clip.
+        if self.style.overflow.x == Some(Overflow::Scroll) {
+            list = list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained);
+        }
         list.style().smooth_scroll = self.style.smooth_scroll;
 
         // The list and the exit animations share a content box: the rows are laid out inside the
@@ -502,30 +505,29 @@ where
             let now = Instant::now();
             let duration = self.duration;
             let easing = self.easing.clone();
-            let rows: Vec<(LeavingRow, Pixels, f32, f32)> = state.update(cx, |state, _| {
+            let rows: Vec<_> = state.update(cx, |state, _| {
                 state
                     .leaving
                     .iter()
                     .map(|leave| {
                         let time = progress(leave.started, now, duration).min(1.0);
-                        (leave.row.clone(), leave.painted_y, easing(time), time)
+                        (leave.row.clone(), leave.painted_y, leave.horizontal, easing(time), time)
                     })
                     .collect()
             });
 
             if !rows.is_empty() {
-                let mut overlay = div().absolute().inset_0();
-                for (row, painted_y, delta, time) in rows {
+                // Like the scrollable list, clip to this content box even without rounded corners.
+                let mut overlay = div().absolute().inset_0().overflow_hidden();
+                for (row, painted_y, horizontal, delta, time) in rows {
                     let element = (row)(window, cx);
                     let element = leave_style(element, delta, time, window, cx);
-                    overlay = overlay.child(
-                        div()
-                            .absolute()
-                            .top(painted_y)
-                            .left(px(0.))
-                            .right(px(0.))
-                            .child(element),
-                    );
+                    let slot = div().absolute().top(painted_y);
+                    let slot = match horizontal {
+                        Some((x, width)) => slot.left(x).w(width),
+                        None => slot.left(px(0.)).right(px(0.)),
+                    };
+                    overlay = overlay.child(slot.child(element));
                 }
                 content = content.child(overlay);
             }
@@ -535,7 +537,7 @@ where
 
         let mut list = container.into_any_element();
         let layout_id = list.request_layout(window, cx);
-        self.list = Some(list);
+        self.list = Some((list, state));
         (layout_id, ())
     }
 
@@ -548,8 +550,20 @@ where
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(list) = self.list.as_mut() {
+        if let Some((list, state)) = self.list.as_mut() {
             list.prepaint(window, cx);
+            // UniformList publishes last_item_size in prepaint; save the matching count here,
+            // not while request_layout can still be measuring a throw-away element.
+            let horizontal = if self.leave.is_some() && self.style.overflow.x == Some(Overflow::Scroll) {
+                let scroll = self.scroll.0.borrow();
+                scroll.last_item_size.map(|size| (scroll.base_handle.offset().x, size.contents.width))
+            } else {
+                None
+            };
+            state.update(cx, |state, _| {
+                state.last_measured_count = self.count;
+                state.last_horizontal = horizontal;
+            });
         }
     }
 
@@ -563,7 +577,7 @@ where
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(list) = self.list.as_mut() {
+        if let Some((list, _)) = self.list.as_mut() {
             list.paint(window, cx);
         }
     }
@@ -624,6 +638,8 @@ struct Tracked {
 struct ActiveLeave {
     row: LeavingRow,
     painted_y: Pixels,
+    /// The horizontal position and content width from before removal, when scrolling on x.
+    horizontal: Option<(Pixels, Pixels)>,
     started: Instant,
 }
 
@@ -648,6 +664,8 @@ struct ListState<K> {
     /// Removed items animating out over the list.
     leaving: Vec<ActiveLeave>,
     last_offset: Option<Pixels>,
+    last_measured_count: usize,
+    last_horizontal: Option<(Pixels, Pixels)>,
     last_row_height: Option<Pixels>,
     last_top_key: Option<K>,
     /// When the previous frame was advanced. A slide that is interrupted mid-flight has to
@@ -664,6 +682,8 @@ impl<K> Default for ListState<K> {
             entering: HashMap::default(),
             leaving: Vec::new(),
             last_offset: None,
+            last_measured_count: 0,
+            last_horizontal: None,
             last_row_height: None,
             last_top_key: None,
             last_now: None,
@@ -715,6 +735,7 @@ impl<K: Hash + Eq + Clone> ListState<K> {
                 self.leaving.push(ActiveLeave {
                     row,
                     painted_y,
+                    horizontal: self.last_horizontal,
                     started: now,
                 });
             }
@@ -726,11 +747,8 @@ impl<K: Hash + Eq + Clone> ListState<K> {
 
         // Scrolling — or the first frame, or the row height changing — is external: nothing
         // about the list's contents changed, so nothing should animate. The tracked indices
-        // are still refreshed, they just don't produce any movement this frame.
-        // The row height comes from `contents.height / count`, and on the frame where the list
-        // grows or shrinks those two are read from different moments (last frame's content
-        // extent, this frame's count), so it wobbles by a fraction of a pixel. Only a *real*
-        // change of the row height should reset the animation, hence the tolerance.
+        // are still refreshed, they just don't produce any movement this frame. Ignore small
+        // differences in the measured height rather than treating them as a resize.
         const ROW_HEIGHT_TOLERANCE: Pixels = px(0.5);
         let row_height_changed = match self.last_row_height {
             Some(last) => (last - row_height).abs() > ROW_HEIGHT_TOLERANCE,
@@ -765,9 +783,9 @@ impl<K: Hash + Eq + Clone> ListState<K> {
         let effective_offset = anchored_offset.unwrap_or(offset.y);
         let effective_top =
             top_index_for(point(offset.x, effective_offset), row_height, count);
-        let span = (viewport_height / row_height).ceil() as usize + 2 * tracking_margin;
         let first = effective_top.saturating_sub(tracking_margin);
-        let last = (effective_top + span.max(tracking_margin)).min(count);
+        let visible_end = ((viewport_height - effective_offset) / row_height).ceil() as usize;
+        let last = visible_end.saturating_add(tracking_margin).min(count);
 
         // Keep both maps' buckets and alternate their roles instead of dropping the old table
         // and allocating another one for every frame.
@@ -888,22 +906,20 @@ impl<K: Hash + Eq + Clone> ListState<K> {
     }
 }
 
-/// The scroll offset and the row height the list measured last time it laid out.
-///
-/// Note which field holds what: `ItemSize::item` is the *list's* own padded size, while
-/// `ItemSize::contents` is the content extent — `row_height * item_count`. The row height is
-/// therefore `contents.height / count`.
+/// The measured row height, padded viewport height, and scroll offset.
+/// `count` must be the count used to produce the scroll handle's content extent.
 fn read_scroll(
     scroll: &UniformListScrollHandle,
     count: usize,
-) -> (Option<Pixels>, crate::Point<Pixels>) {
+) -> (Option<Pixels>, Pixels, crate::Point<Pixels>) {
     let state = scroll.0.borrow();
     let row_height = match (count, state.last_item_size) {
         (0, _) | (_, None) => None,
         (count, Some(size)) => Some(size.contents.height / count as f32),
     }
     .filter(|height| *height > Pixels::ZERO);
-    (row_height, state.base_handle.offset())
+    let viewport_height = state.last_item_size.map_or(Pixels::ZERO, |size| size.item.height);
+    (row_height, viewport_height, state.base_handle.offset())
 }
 
 /// The index of the first visible item, mirroring how `uniform_list` computes its range.
@@ -1168,9 +1184,7 @@ mod tests {
 
     #[test]
     fn a_wobbling_row_height_does_not_reset_the_animation() {
-        // `row_height` is derived from `contents.height / count`, and on the frame the list
-        // grows those two come from different moments, so it wobbles by a fraction of a pixel.
-        // That must not look like "the list was re-laid out externally".
+        // A sub-pixel difference in the measured row height is not a meaningful resize.
         let mut harness = Harness::new(50);
         harness.frame();
 
@@ -1457,6 +1471,151 @@ mod rendering_tests {
         );
     }
 
+    #[hgpui::test]
+    fn rows_measure_at_their_padded_flex_width(cx: &mut TestAppContext) {
+        struct FlexView(UniformListScrollHandle);
+        impl Render for FlexView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().w(px(200.)).h(px(160.)).child(div().w(px(60.)).flex_none()).child(
+                    animated_uniform_list("items", &self.0)
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(10.))
+                        .count(8)
+                        .key_of(|index| index)
+                        .rows(|range, _, _| {
+                            range
+                                .map(|index| {
+                                    div().w_full().aspect_ratio(2.).debug_selector(move || format!("ratio-{index}"))
+                                })
+                                .collect()
+                        }),
+                )
+            }
+        }
+
+        let scroll = UniformListScrollHandle::new();
+        let window = cx.open_window(size(px(300.), px(400.)), {
+            let scroll = scroll.clone();
+            move |_, _| FlexView(scroll)
+        });
+        cx.run_until_parked();
+        let item_size = scroll.0.borrow().last_item_size.unwrap();
+        assert_eq!(item_size.item, size(px(120.), px(140.)));
+        assert_eq!(item_size.contents.height, px(480.), "eight 60px rows");
+        window.update(cx, |_, window, _| {
+            let bounds = &window.rendered_frame.debug_bounds;
+            assert_eq!(bounds["ratio-0"], Bounds::new(point(px(70.), px(10.)), size(px(120.), px(60.))));
+            assert_eq!(bounds["ratio-1"].origin.y, px(70.));
+            assert_eq!(bounds["ratio-2"].origin.y, px(130.));
+            assert!(!bounds.contains_key("ratio-3"));
+        }).unwrap();
+    }
+
+    #[hgpui::test]
+    fn tracking_uses_the_list_viewport_including_partially_visible_rows(cx: &mut TestAppContext) {
+        struct ShortView {
+            scroll: UniformListScrollHandle,
+            last_tracked: Rc<Cell<usize>>,
+        }
+        impl Render for ShortView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let last_tracked = self.last_tracked.clone();
+                div().size_full().child(
+                    animated_uniform_list("items", &self.scroll)
+                        .h(px(50.))
+                        .p(px(5.))
+                        .tracking_margin(1)
+                        .count(100)
+                        .key_of(move |index| {
+                            last_tracked.set(last_tracked.get().max(index));
+                            index
+                        })
+                        .rows(|range, _, _| range.map(|_| div().h(px(20.))).collect()),
+                )
+            }
+        }
+
+        let scroll = UniformListScrollHandle::new();
+        let last_tracked = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(300.), px(400.)), {
+            let scroll = scroll.clone();
+            let last_tracked = last_tracked.clone();
+            move |_, _| ShortView { scroll, last_tracked }
+        });
+        cx.run_until_parked();
+        draw_padded(cx, &window);
+        assert_eq!(last_tracked.get(), 2, "two rows fit plus one is tracked past the edge");
+
+        scroll.0.borrow().base_handle.set_offset_immediate(point(px(0.), px(-5.)));
+        draw_padded(cx, &window);
+        assert_eq!(last_tracked.get(), 3, "the third row is partially visible before the margin");
+    }
+
+    #[hgpui::test]
+    fn wide_rows_can_scroll_horizontally(cx: &mut TestAppContext) {
+        struct WideView {
+            scroll: UniformListScrollHandle,
+            keys: Vec<usize>,
+            leaving: LeavingHandle<usize>,
+        }
+        impl Render for WideView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let keys: Rc<[usize]> = self.keys.clone().into();
+                let row_keys = keys.clone();
+                let mut list = animated_uniform_list("items", &self.scroll)
+                    .w(px(140.))
+                    .h(px(60.))
+                    .p(px(10.));
+                list.style().overflow.x = Some(crate::Overflow::Scroll);
+                div().size_full().child(
+                    list.count(keys.len())
+                        .key_of(move |index| keys[index])
+                        .leaving(&self.leaving)
+                        .leave(|row, _, _, _, _| row)
+                        .duration(Duration::from_secs(60))
+                        .rows(move |range, _, _| {
+                            range.map(|index| {
+                                let key = row_keys[index];
+                                let row = if key == 0 { div().w(px(300.)) } else { div().w_full() };
+                                row.h(px(20.)).debug_selector(move || format!("wide-{key}"))
+                            }).collect()
+                        }),
+                )
+            }
+        }
+
+        let scroll = UniformListScrollHandle::new();
+        let window = cx.open_window(size(px(400.), px(300.)), {
+            let scroll = scroll.clone();
+            move |_, _| WideView {
+                scroll,
+                keys: (0..8).collect(),
+                leaving: LeavingHandle::new(),
+            }
+        });
+        cx.run_until_parked();
+        let base = scroll.0.borrow().base_handle.clone();
+        let full_width_before = padded_bounds(cx, &window, "wide-1").size.width;
+        assert_eq!((base.max_offset().x, full_width_before), (px(180.), px(300.)));
+        base.set_offset_immediate(point(px(-80.), px(0.)));
+        draw_padded(cx, &window);
+        assert_eq!(base.offset().x, px(-80.));
+        let before_exit = padded_bounds(cx, &window, "wide-1");
+        assert_eq!(before_exit.left(), px(-70.));
+        assert_eq!(before_exit.size.width, full_width_before);
+
+        window.update(cx, |view, _, cx| {
+            let key = view.keys.remove(1);
+            view.leaving.push(key, |_, _| {
+                div().w_full().h(px(20.)).debug_selector(|| "wide-exit".into()).into_any_element()
+            });
+            cx.notify();
+        }).unwrap();
+        draw_padded(cx, &window);
+        assert_eq!(padded_bounds(cx, &window, "wide-exit"), before_exit);
+    }
+
     /// A list that carries padding itself, like a chat column with a gutter: the rows are laid
     /// out inside the padding, while the exit animations position themselves against the
     /// container's padding box.
@@ -1502,7 +1661,7 @@ mod rendering_tests {
 
     type PaddedWindow = crate::WindowHandle<PaddedView>;
 
-    fn draw_padded(cx: &mut TestAppContext, window: &PaddedWindow) {
+    fn draw_padded<V: Render + 'static>(cx: &mut TestAppContext, window: &crate::WindowHandle<V>) {
         cx.update_window(**window, |_, window, cx| {
             let token = window.draw(cx);
             token.clear(cx);
@@ -1510,9 +1669,9 @@ mod rendering_tests {
         .expect("window update failed");
     }
 
-    fn padded_bounds(
+    fn padded_bounds<V: Render + 'static>(
         cx: &mut TestAppContext,
-        window: &PaddedWindow,
+        window: &crate::WindowHandle<V>,
         selector: &'static str,
     ) -> Bounds<Pixels> {
         window
@@ -1529,6 +1688,33 @@ mod rendering_tests {
         window
             .update(cx, |_, window, cx| window.simulate_next_frame(cx))
             .expect("window update failed")
+    }
+
+    #[hgpui::test]
+    fn inserting_a_row_above_keeps_the_scrolled_row_in_place(cx: &mut TestAppContext) {
+        let keys = Rc::new(RefCell::new((0..12u64).collect::<Vec<_>>()));
+        let scroll = UniformListScrollHandle::new();
+        let window = cx.open_window(size(px(300.), px(400.)), {
+            let keys = keys.clone();
+            let scroll = scroll.clone();
+            move |_, _| PaddedView {
+                keys,
+                scroll,
+                leaving: LeavingHandle::new(),
+            }
+        });
+        cx.run_until_parked();
+        let base = scroll.0.borrow().base_handle.clone();
+        base.set_offset_immediate(point(px(0.), px(-20.)));
+        draw_padded(cx, &window);
+        let before = padded_bounds(cx, &window, "row-1");
+        assert_eq!(before.top(), px(16.));
+
+        keys.borrow_mut().insert(0, 999);
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        draw_padded(cx, &window);
+        assert_eq!(base.offset().y, px(-40.));
+        assert_eq!(padded_bounds(cx, &window, "row-1"), before);
     }
 
     /// The last item leaving has to animate out like any other: nothing else is moving then, so
@@ -1574,6 +1760,44 @@ mod rendering_tests {
             padded_bounds(cx, &window, "leaving").origin,
             before.origin,
             "the item that went away is on its way out from where it was"
+        );
+    }
+
+    #[hgpui::test]
+    fn an_exit_uses_the_same_rectangular_clip_as_live_rows(cx: &mut TestAppContext) {
+        let keys = Rc::new(RefCell::new((0..20u64).collect::<Vec<_>>()));
+        let leaving = LeavingHandle::new();
+        let scroll = UniformListScrollHandle::new();
+        let window = cx.open_window(size(px(300.), px(400.)), {
+            let keys = keys.clone();
+            let leaving = leaving.clone();
+            let scroll = scroll.clone();
+            move |_, _| PaddedView { keys, leaving, scroll }
+        });
+        cx.run_until_parked();
+        scroll.0.borrow().base_handle.set_offset_immediate(point(px(0.), px(-25.)));
+        draw_padded(cx, &window);
+        assert_eq!(padded_bounds(cx, &window, "row-1").top(), px(11.));
+
+        let clip = Rc::new(Cell::new(None));
+        keys.borrow_mut().remove(1);
+        leaving.push(1, {
+            let clip = clip.clone();
+            move |_, _| {
+                let clip = clip.clone();
+                let mut row = div().h(px(20.));
+                row.interactivity().on_prepaint(move |_, window, _| {
+                    clip.set(Some(window.content_mask().bounds));
+                });
+                row.into_any_element()
+            }
+        });
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        draw_padded(cx, &window);
+        assert_eq!(
+            clip.get(),
+            Some(Bounds::new(point(px(16.), px(16.)), size(px(268.), px(168.)))),
+            "the exit should stay clipped to the padded viewport while animating"
         );
     }
 

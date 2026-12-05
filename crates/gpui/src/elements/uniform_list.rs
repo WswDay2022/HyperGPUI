@@ -364,8 +364,10 @@ impl Element for UniformList {
 
         // The row builder can read the current Window and App. In particular, the
         // ancestor clip is available now but not during Infer's intrinsic measurement.
-        // Measure in the same phase that builds visible rows. Auto only measures here.
-        let longest_item_size = self.measure_item(None, window, cx);
+        // FitList rows are laid out at the padded viewport width, so measure them at
+        // that width too. Only horizontally unconstrained rows need their intrinsic width.
+        let item_width = (!can_scroll_horizontally).then_some(padded_bounds.size.width);
+        let longest_item_size = self.measure_item(item_width, window, cx);
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -523,13 +525,9 @@ impl Element for UniformList {
                                 + scroll_offset
                                 + point(Pixels::ZERO, item_height * ix);
 
-                            let available_width = if can_scroll_horizontally {
-                                padded_bounds.size.width + scroll_offset.x.abs()
-                            } else {
-                                padded_bounds.size.width
-                            };
+                            // Scrolling translates the content; it must not resize a fill-width row.
                             let available_space = size(
-                                AvailableSpace::Definite(available_width),
+                                AvailableSpace::Definite(content_size.width),
                                 AvailableSpace::Definite(item_height),
                             );
                             item.layout_as_root(available_space, window, cx);
