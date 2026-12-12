@@ -207,8 +207,8 @@ impl BlurResources {
 }
 
 struct DirectXRenderPipelines {
-    shadow_pipeline: PipelineState<Shadow>,
-    quad_pipeline: PipelineState<Quad>,
+    shadow_pipeline: PipelineState<Shadow<GpuBackground>>,
+    quad_pipeline: PipelineState<Quad<GpuBackground>>,
     path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
@@ -241,6 +241,8 @@ struct DirectXGlobalElements {
     /// Fingerprint and length of the arena currently in `mask_buffer`. `None` after a buffer
     /// (re)allocation so the next frame forces an upload.
     mask_uploaded: Option<(u64, usize)>,
+    /// Allocated only when a frame uses extended gradients; reused across subsequent frames.
+    gradient_stop_buffer: Option<GradientStopBuffer>,
     sampler: Option<ID3D11SamplerState>,
     /// Clamp-addressed sampler used by the blur passes: gaussian taps may leave the texture at
     /// the window edges, and must clamp like CSS rather than wrap around to the far side.
@@ -250,6 +252,12 @@ struct DirectXGlobalElements {
     /// Rasterizer state with scissor enabled, used by the blur passes so they only touch the
     /// blurred element's region instead of the whole viewport.
     scissor_rasterizer_state: Option<ID3D11RasterizerState>,
+}
+
+struct GradientStopBuffer {
+    buffer: ID3D11Buffer,
+    view: Option<ID3D11ShaderResourceView>,
+    capacity: usize,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -578,15 +586,7 @@ impl DirectXRenderer {
             .device_context
             .clone();
 
-        // The content-mask chain arena is shared by every primitive pipeline for the whole
-        // frame; no other pass binds t5, so one bind here is enough.
-        if let Some(mask_view) = self.globals.mask_view.clone() {
-            let binding = Some(mask_view);
-            unsafe {
-                ctx.PSSetShaderResources(5, Some(slice::from_ref(&binding)));
-                ctx.VSSetShaderResources(5, Some(slice::from_ref(&binding)));
-            }
-        }
+        self.globals.bind_scene_arenas(&ctx, scene);
 
         if use_offscreen {
             unsafe {
@@ -909,12 +909,8 @@ impl DirectXRenderer {
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
-        self.globals.update_content_masks(
-            &devices.device,
-            &devices.device_context,
-            &scene.mask_chains,
-            scene.mask_chains_fingerprint(),
-        )?;
+        self.globals
+            .upload_scene_arenas(&devices.device, &devices.device_context, scene)?;
 
         self.pipelines.upload_instances(&devices.device, &devices.device_context, scene)
     }
@@ -958,7 +954,7 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>], target: PathTarget) -> Result<()> {
+    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels, GpuBackground>], target: PathTarget) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -1021,7 +1017,7 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels>], target: PathTarget) -> Result<()> {
+    fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels, GpuBackground>], target: PathTarget) -> Result<()> {
         let Some(first_path) = paths.first() else {
             return Ok(());
         };
@@ -1929,11 +1925,81 @@ impl DirectXGlobalElements {
             mask_view,
             mask_capacity,
             mask_uploaded: None,
+            gradient_stop_buffer: None,
             sampler,
             blur_sampler,
             rasterizer_state: Some(create_rasterizer_state(device, false)?),
             scissor_rasterizer_state: Some(create_rasterizer_state(device, true)?),
         })
+    }
+
+    fn upload_scene_arenas(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        scene: &Scene,
+    ) -> Result<()> {
+        self.update_content_masks(
+            device,
+            context,
+            &scene.mask_chains,
+            scene.mask_chains_fingerprint(),
+        )?;
+        self.update_gradient_stops(device, context, &scene.gradient_stops)
+    }
+
+    fn bind_scene_arenas(&self, context: &ID3D11DeviceContext, scene: &Scene) {
+        // No pass rebinds these raw SRV slots, so share the bindings across the frame.
+        let masks = Some(slice::from_ref(&self.mask_view));
+        unsafe {
+            context.VSSetShaderResources(interface::CONTENT_MASKS_TEXTURE_REGISTER, masks);
+            context.PSSetShaderResources(interface::CONTENT_MASKS_TEXTURE_REGISTER, masks);
+        }
+        if !scene.quads.is_empty() || !scene.shadows.is_empty() || !scene.paths.is_empty() {
+            // Only fragment paint shaders declare t6. Inline paints don't read it, so the
+            // existing raw mask view keeps the slot valid without a dummy allocation/upload.
+            let stops = self
+                .gradient_stop_buffer
+                .as_ref()
+                .filter(|_| !scene.gradient_stops.is_empty())
+                .map_or(&self.mask_view, |arena| &arena.view);
+            unsafe {
+                context.PSSetShaderResources(
+                    interface::GRADIENT_STOPS_TEXTURE_REGISTER,
+                    Some(slice::from_ref(stops)),
+                );
+            }
+        }
+    }
+
+    fn update_gradient_stops(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        stops: &[LinearColorStop],
+    ) -> Result<()> {
+        if stops.is_empty() {
+            return Ok(());
+        }
+        if let Some(arena) = &self.gradient_stop_buffer
+            && stops.len() <= arena.capacity
+        {
+            return update_buffer(context, &arena.buffer, stops);
+        }
+
+        // Each record is 20 bytes; raw views address words, not records. The view covers the
+        // whole allocation so even stop offsets that are not 16-byte aligned remain valid.
+        let stride = std::mem::size_of::<LinearColorStop>();
+        let capacity = stops
+            .len()
+            .checked_next_power_of_two()
+            .filter(|&capacity| capacity <= u32::MAX as usize / stride)
+            .context("gradient stop buffer size exceeds DX11 ByteWidth")?;
+        let buffer = create_buffer(device, stride, capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        update_buffer(context, &buffer, stops)?;
+        self.gradient_stop_buffer = Some(GradientStopBuffer { buffer, view, capacity });
+        Ok(())
     }
 
     /// Uploads the frame's content-mask chain arena (`Scene::mask_chains`) into the raw buffer
@@ -3208,8 +3274,8 @@ mod tests {
     use hgpui::{
         bounds, hsla, linear_color_stop, linear_gradient, point, px, radial_gradient, rgba, size,
         AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BorderStyle, Bounds, ColorSpace,
-        ContentMask, Corners, DevicePixels, Edges, PolychromeSprite, Quad, RadialShape, RadialSize,
-        ScaledPixels, Shadow, TileId, TransformationMatrix, red, transparent_black,
+        ContentMask, Corners, DevicePixels, Edges, GpuBackground, PolychromeSprite, RadialShape,
+        RadialSize, ScaledPixels, TileId, TransformationMatrix, red, transparent_black,
     };
     use std::slice;
     use windows::core::Interface;
@@ -3236,6 +3302,14 @@ mod tests {
     };
 
     const TEST_SIZE: u32 = 64;
+
+    // These fixtures are uploaded directly, so they must use the packed scene ABI.
+    type Quad = hgpui::Quad<GpuBackground>;
+    type Shadow = hgpui::Shadow<GpuBackground>;
+
+    fn inline_paint(color: impl Into<Background>) -> GpuBackground {
+        color.into().gpu_inline()
+    }
 
     #[test]
     fn filter_uniforms_allocate_only_on_first_pass() -> Result<()> {
@@ -3520,7 +3594,7 @@ mod tests {
 
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad])?;
@@ -3644,8 +3718,8 @@ mod tests {
         let border_quad = Quad {
             bounds: quad_bounds,
             content_mask: viewport_mask,
-            background: Background::from(transparent_black()),
-            border_color: red().into(),
+            background: Background::from(transparent_black()).gpu_inline(),
+            border_color: inline_paint(red()),
             border_widths: Edges {
                 top: ScaledPixels(4.0),
                 right: ScaledPixels(4.0),
@@ -3682,7 +3756,7 @@ mod tests {
 
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             corner_radii: rounded_corners,
             transformation: translate,
             ..Default::default()
@@ -3713,7 +3787,7 @@ mod tests {
 
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             corner_radii: rounded_corners,
             transformation: skew,
             ..Default::default()
@@ -3746,8 +3820,8 @@ mod tests {
 
                 fade_out: Default::default(),
             },
-            background: Background::from(transparent_black()),
-            border_color: red().into(),
+            background: Background::from(transparent_black()).gpu_inline(),
+            border_color: inline_paint(red()),
             border_widths: Edges {
                 top: ScaledPixels(4.0),
                 right: ScaledPixels(4.0),
@@ -3810,7 +3884,7 @@ mod tests {
 
                 fade_out: Default::default(),
             },
-            background: hgpui::checkerboard(rgba(0xff0000ff), 8.0),
+            background: hgpui::checkerboard(rgba(0xff0000ff), 8.0).gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad])?;
@@ -4852,9 +4926,12 @@ mod tests {
             },
             background: linear_gradient(
                 90.0,
-                linear_color_stop(hsla(0.0, 0.0, 0.25, 1.0), 0.0),
-                linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
-            ),
+                [
+                    linear_color_stop(hsla(0.0, 0.0, 0.25, 1.0), 0.0),
+                    linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
+                ],
+            )
+            .gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad])?;
@@ -4899,6 +4976,67 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn hlsl_multistop_gradient_scene_readback() -> Result<()> {
+        let (device, context) = create_warp_device().expect("WARP is required for gradient readback");
+        let globals = install_globals(&device, &context)?;
+        let (texture, rtv, staging) = make_render_target(&device)?;
+        let mut pipelines = DirectXRenderPipelines::new(&device)?;
+        let mut arenas = super::DirectXGlobalElements::new(&device)?;
+        let mut scene = hgpui::Scene::default();
+
+        // Pack an unrelated ramp first: the quad must read its own nonzero arena offset.
+        let _ = scene.pack_background(&linear_gradient(
+            90.0,
+            [0.0, 0.5, 1.0].map(|at| linear_color_stop(rgba(0xffffffff), at)),
+        ));
+        let background = scene.pack_background(&linear_gradient(
+            90.0,
+            [
+                linear_color_stop(rgba(0xff0000ff), 0.15),
+                linear_color_stop(rgba(0x00ff00ff), 0.40),
+                linear_color_stop(rgba(0x00ff00ff), 0.60),
+                linear_color_stop(rgba(0x0000ffff), 0.85),
+            ],
+        ));
+        scene.quads.push(Quad {
+            bounds: bounds(
+                point(ScaledPixels(8.0), ScaledPixels(8.0)),
+                size(ScaledPixels(48.0), ScaledPixels(48.0)),
+            ),
+            content_mask: viewport_mask(),
+            background,
+            ..Default::default()
+        });
+        arenas.upload_scene_arenas(&device, &context, &scene)?;
+        arenas.bind_scene_arenas(&context, &scene);
+        pipelines.upload_instances(&device, &context, &scene)?;
+
+        for smoothed in [false, true] {
+            unsafe {
+                context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                context.OMSetRenderTargets(Some(slice::from_ref(&Some(rtv.clone()))), None);
+            }
+            pipelines.draw_quads_range(
+                &device,
+                &context,
+                &[test_viewport()],
+                &globals,
+                0,
+                1,
+                smoothed,
+            )?;
+            for (x, expected) in [(12, [0, 0, 255]), (32, [0, 255, 0]), (51, [255, 0, 0])] {
+                let pixel = read_pixel(&context, &texture, &staging, x, 32)?;
+                assert!(
+                    pixel[..3].iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 5),
+                    "multistop gradient at x={x} (smoothed={smoothed}): expected {expected:?}, got {pixel:?} (BGRA)"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Renders a radial gradient with the default elliptical ending shape and asserts points along
     /// the diagonal. The ramp is parametrised so the ellipse meets the quad's farthest corner at
     /// t = 1: `t = length(offset / (farthest_side * sqrt(2)))`. With a 48x48 quad centered at
@@ -4935,7 +5073,8 @@ mod tests {
                 point(0.5, 0.5),
                 linear_color_stop(hsla(0.0, 0.0, 0.25, 1.0), 0.0),
                 linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
-            ),
+            )
+            .gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad])?;
@@ -5025,7 +5164,8 @@ mod tests {
                 linear_color_stop(hsla(0.0, 0.0, 0.25, 1.0), 0.0),
                 linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
             )
-            .radial_shape(RadialShape::Circle),
+            .radial_shape(RadialShape::Circle)
+            .gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad])?;
@@ -5123,7 +5263,8 @@ mod tests {
                     linear_color_stop(hsla(0.0, 0.0, 0.25, 1.0), 0.0),
                     linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
                 )
-                .radial_size(keyword),
+                .radial_size(keyword)
+                .gpu_inline(),
                 ..Default::default()
             };
             pipeline.update_buffer(&device, &context, &[quad])?;
@@ -5174,7 +5315,8 @@ mod tests {
                 linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
             )
             .radial_size(RadialSize::FarthestSide)
-            .radial_shape(RadialShape::Circle),
+            .radial_shape(RadialShape::Circle)
+            .gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad])?;
@@ -5227,7 +5369,7 @@ mod tests {
                 size(ScaledPixels(24.0), ScaledPixels(24.0)),
             ),
             content_mask,
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let green = Quad {
@@ -5236,7 +5378,7 @@ mod tests {
                 size(ScaledPixels(24.0), ScaledPixels(24.0)),
             ),
             content_mask,
-            background: Background::from(rgba(0x00ff00ff)),
+            background: Background::from(rgba(0x00ff00ff)).gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[red, green])?;
@@ -5488,7 +5630,7 @@ mod tests {
                 corner_radii: Corners::default(),
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let target = render_quad(&device, &context, quad, [0.0, 0.0, 0.0, 1.0])?;
@@ -5537,7 +5679,7 @@ mod tests {
                 corner_radii: Corners::default(),
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             transformation: TransformationMatrix {
                 rotation_scale: [[0.25, 0.0], [0.0, 0.25]],
                 translation: [12.3, 12.3],
@@ -5590,7 +5732,7 @@ mod tests {
 
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let target = render_quad(&device, &context, quad, [0.0, 0.0, 0.0, 1.0])?;
@@ -5995,7 +6137,7 @@ mod tests {
                 },
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let target = render_quad(&device, &context, quad, [0.0, 0.0, 0.0, 1.0])?;
@@ -6064,7 +6206,7 @@ mod tests {
             // The lossy single mask is what the pre-chain code would have used.
             content_mask: child,
             mask_chain: (2 << 24) | 0,
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let target = render_quad_with_mask_chain(
@@ -6122,7 +6264,7 @@ mod tests {
             bounds: quad_bounds,
             content_mask: concentric_child,
             mask_chain: (2 << 24) | 0,
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let target = render_quad_with_mask_chain(
@@ -6161,7 +6303,7 @@ mod tests {
                 size(ScaledPixels(48.0), ScaledPixels(2.0)),
             ),
             content_mask: viewport_mask(),
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             ..Default::default()
         };
         let target = render_quad(&device, &context, quad, [0.0, 0.0, 0.0, 1.0])?;
@@ -6199,8 +6341,8 @@ mod tests {
             ),
             // A mask larger than the transformed quad keeps the mask out of the measurement.
             content_mask: viewport_mask(),
-            background: Background::from(rgba(0xff0000ff)),
-            border_color: red().into(),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
+            border_color: inline_paint(red()),
             border_widths: Edges {
                 top: ScaledPixels(4.0),
                 right: ScaledPixels(4.0),
@@ -6358,7 +6500,7 @@ mod tests {
                 size(ScaledPixels(16.0), ScaledPixels(16.0)),
             ),
             content_mask: viewport_mask(),
-            background: Background::from(rgba(color)),
+            background: Background::from(rgba(color)).gpu_inline(),
             ..Default::default()
         };
         pipeline.update_buffer(&device, &context, &[quad(8.0, 0xff0000ff), quad(40.0, 0x00ff00ff)])?;
@@ -6425,8 +6567,8 @@ mod tests {
                 corner_radii: Corners::default(),
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
-            border_color: red().into(),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
+            border_color: inline_paint(red()),
             border_widths,
             ..Default::default()
         };
@@ -6493,7 +6635,7 @@ mod tests {
                 // A constant st is the degenerate case: alpha falls back to a solid fill.
                 None => point(0.0, 0.0),
             },
-            color,
+            color: color.gpu_inline(),
             bounds: path_bounds,
             content_mask: content_mask.bounds,
             mask_chain,
@@ -6602,8 +6744,10 @@ mod tests {
         };
         let color = linear_gradient(
             90.0,
-            linear_color_stop(hsla(0.0, 0.0, 0.0, 1.0), 0.0),
-            linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
+            [
+                linear_color_stop(hsla(0.0, 0.0, 0.0, 1.0), 0.0),
+                linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
+            ],
         )
         .color_space(ColorSpace::Srgb);
         let target = render_path(
@@ -6685,7 +6829,8 @@ mod tests {
                 linear_color_stop(hsla(0.0, 0.0, 1.0, 1.0), 1.0),
             )
             .radial_size(RadialSize::ClosestCorner)
-            .color_space(ColorSpace::Srgb),
+            .color_space(ColorSpace::Srgb)
+            .gpu_inline(),
             ..Default::default()
         };
         let target = render_quad(&device, &context, quad, [0.0, 0.0, 0.0, 1.0])?;
@@ -6708,8 +6853,8 @@ mod tests {
                 size(ScaledPixels(32.0), ScaledPixels(32.0)),
             ),
             content_mask: viewport_mask(),
-            background: Background::from(transparent_black()),
-            border_color: transparent_black().into(),
+            background: Background::from(transparent_black()).gpu_inline(),
+            border_color: inline_paint(transparent_black()),
             border_widths: Edges {
                 top: ScaledPixels(4.0),
                 right: ScaledPixels(4.0),
@@ -6762,13 +6907,13 @@ mod tests {
             ),
             corner_radii: Corners::default(),
             content_mask: viewport_mask(),
-            color: red().into(),
+            color: inline_paint(red()),
             element_bounds: bounds(
                 point(ScaledPixels(16.75), ScaledPixels(16.75)),
                 size(ScaledPixels(30.5), ScaledPixels(30.5)),
             ),
             element_corner_radii: Corners::default(),
-            inset_and_mask_chain: Shadow::pack_inset_and_mask_chain(true, 0),
+            inset_and_mask_chain: hgpui::Shadow::pack_inset_and_mask_chain(true, 0),
             corner_smoothing: 0.0,
         };
         pipeline.update_buffer(&device, &context, &[shadow])?;
@@ -6802,7 +6947,7 @@ mod tests {
                 size(ScaledPixels(32.0), ScaledPixels(32.0)),
             ),
             content_mask: viewport_mask(),
-            background: hgpui::checkerboard(rgba(0xff0000ff), 0.0),
+            background: hgpui::checkerboard(rgba(0xff0000ff), 0.0).gpu_inline(),
             ..Default::default()
         };
         // Blue clear (BGRA [255, 0, 0, 255]).
@@ -6827,8 +6972,8 @@ mod tests {
                 size(ScaledPixels(32.0), ScaledPixels(32.0)),
             ),
             content_mask: viewport_mask(),
-            background: Background::from(transparent_black()),
-            border_color: red().into(),
+            background: Background::from(transparent_black()).gpu_inline(),
+            border_color: inline_paint(red()),
             border_widths: Edges {
                 top: ScaledPixels(0.0),
                 right: ScaledPixels(0.0),
@@ -6850,7 +6995,7 @@ mod tests {
         Quad {
             bounds: bounds(point(ScaledPixels(16.), ScaledPixels(16.)), size(ScaledPixels(32.), ScaledPixels(32.))),
             content_mask: viewport_mask(),
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             corner_radii: Corners { top_left: ScaledPixels(12.), top_right: ScaledPixels(12.), bottom_right: ScaledPixels(12.), bottom_left: ScaledPixels(12.) },
             corner_smoothing: 1.,
             ..Default::default()
@@ -6915,7 +7060,7 @@ mod tests {
         scene.shadows.resize(5, Shadow {
             order: 0, bounds: quad.bounds, element_bounds: quad.bounds,
             corner_radii: quad.corner_radii, element_corner_radii: quad.corner_radii,
-            content_mask: viewport_mask(), color: red().into(), blur_radius: ScaledPixels(4.),
+            content_mask: viewport_mask(), color: inline_paint(red()), blur_radius: ScaledPixels(4.),
             inset_and_mask_chain: 0, corner_smoothing: 1.,
         });
         scene.polychrome_sprites.resize(17, PolychromeSprite {
@@ -6970,7 +7115,7 @@ mod tests {
                 corner_radii: radii,
                 fade_out: Default::default(),
             },
-            background: Background::from(rgba(0xff0000ff)),
+            background: Background::from(rgba(0xff0000ff)).gpu_inline(),
             corner_radii: radii,
             corner_smoothing: 1.0,
             ..Default::default()
@@ -7049,8 +7194,8 @@ mod tests {
         let make_quad = |length: f32, gap: f32| Quad {
             bounds: quad_bounds,
             content_mask: viewport_mask(),
-            background: Background::from(transparent_black()),
-            border_color: red().into(),
+            background: Background::from(transparent_black()).gpu_inline(),
+            border_color: inline_paint(red()),
             border_widths: Edges {
                 top: ScaledPixels(4.0),
                 right: ScaledPixels(4.0),

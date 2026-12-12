@@ -4879,7 +4879,7 @@ impl Window {
                 self.next_frame.scene.insert_primitive(Quad {
                     content_mask,
                     mask_chain,
-                    ..quad
+                    ..quad.clone()
                 });
             }
         }
@@ -8735,9 +8735,9 @@ mod tests {
                     Background::from(rgba(0xdd0000ff)),
                     Background::from(rgba(0xbb0000ff)),
                     Background::from(rgba(0x990000ff)),
-                ];
-                let green_bg = Background::from(rgba(0x00ff00ff));
-                let blue_border: Background = crate::rgb_to_hsla(rgba(0x0000ffff)).into();
+                ].map(|background| background.gpu_inline());
+                let green_bg = Background::from(rgba(0x00ff00ff)).gpu_inline();
+                let blue_border = Background::from(crate::rgb_to_hsla(rgba(0x0000ffff))).gpu_inline();
                 let red_indices: Vec<usize> = quads
                     .iter()
                     .enumerate()

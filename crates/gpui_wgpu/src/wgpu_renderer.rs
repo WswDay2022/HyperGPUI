@@ -1,10 +1,10 @@
 use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext, WgpuDeviceRequirements};
 use bytemuck::{Pod, Zeroable};
 use hgpui::{
-    AtlasTextureId, BackdropFilter, Bounds, ContentMask, DevicePixels,
-    FilterBoundary, GpuSpecs, MonochromeSprite, PaintSurface, Path, Point, PolychromeSprite,
-    PrimitiveBatch, Quad, ScaledFilter, ScaledPixels, Scene, Shadow, Size, SubpixelSprite,
-    TransformationMatrix, Underline, get_gamma_correction_ratios,
+    AtlasTextureId, BackdropFilter, Bounds, ContentMask, DevicePixels, FilterBoundary,
+    GpuBackground, GpuSpecs, LinearColorStop, MonochromeSprite, PaintSurface, Path, Point,
+    PolychromeSprite, PrimitiveBatch, Quad, ScaledFilter, ScaledPixels, Scene, Shadow, Size,
+    SubpixelSprite, TransformationMatrix, Underline, get_gamma_correction_ratios,
 };
 use hgpui_render::blur_region::{blur_pass_plan, filter_copy_region};
 use hgpui_render::shaders::interface;
@@ -296,7 +296,7 @@ fn visible_transformed_items<'a, T: Clone>(
 
 #[cfg(test)]
 mod visibility_tests {
-    use super::{Quad, TransformationMatrix, visible_items, visible_transformed_items};
+    use super::{GpuBackground, Quad, TransformationMatrix, visible_items, visible_transformed_items};
     use hgpui::{Bounds, ScaledPixels, bounds, point, size};
     use std::cell::Cell;
 
@@ -313,7 +313,7 @@ mod visibility_tests {
         let translate_x = |x| {
             TransformationMatrix::unit().translate(point(ScaledPixels(x), ScaledPixels(0.0)))
         };
-        let quads = [
+        let quads: [Quad<GpuBackground>; 3] = [
             Quad {
                 bounds: rect(8.0, 3.0),
                 transformation: translate_x(120.0),
@@ -416,8 +416,11 @@ struct WgpuPipelines {
     blur_composite: wgpu::RenderPipeline,
 }
 
+const GRADIENT_STOP_STRIDE: u64 = std::mem::size_of::<LinearColorStop>() as u64;
+
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
+    gradient_globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
     instances_with_texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
@@ -453,6 +456,7 @@ struct WgpuResources {
     blur_params_extra: RefCell<Vec<wgpu::Buffer>>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
+    gradient_globals_bind_group: wgpu::BindGroup,
     path_globals_bind_group: wgpu::BindGroup,
     /// Frame-wide content-mask chain arena, bound at `@group(0) @binding(2)` in every
     /// shader pipeline. Grown on demand when a frame needs more chains.
@@ -461,6 +465,9 @@ struct WgpuResources {
     /// Fingerprint and length of the arena currently in `content_mask_buffer`; `None` after a
     /// capacity growth forces the next frame to upload.
     content_mask_uploaded: Option<(u64, usize)>,
+    /// Only allocated for frames with out-of-line gradient stops. Until then the gradient
+    /// bind groups alias one stop-sized range of `content_mask_buffer` as a dummy binding.
+    gradient_stops_buffer: Option<wgpu::Buffer>,
     instance_buffer: wgpu::Buffer,
     path_targets: [OnceCell<WgpuPathTargets>; PATH_TARGET_SLOTS],
     /// Blur offscreen targets. Allocated lazily (only when a frame actually uses a blur filter)
@@ -815,8 +822,6 @@ impl WgpuRenderer {
             mapped_at_creation: false,
         });
 
-        // The mask arena is bound into both globals bind groups, so it can grow but never be
-        // resized in place; `ensure_content_mask_capacity` recreates the groups on growth.
         let content_mask_capacity = 8 * std::mem::size_of::<ContentMask<ScaledPixels>>() as u64;
         let content_mask_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("content_mask_buffer"),
@@ -825,59 +830,24 @@ impl WgpuRenderer {
             mapped_at_creation: false,
         });
 
-        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals_bind_group"),
-            layout: &bind_group_layouts.globals,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: 0,
-                        size: Some(NonZeroU64::new(globals_size).unwrap()),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: gamma_offset,
-                        size: Some(NonZeroU64::new(gamma_size).unwrap()),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: content_mask_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        let path_globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("path_globals_bind_group"),
-            layout: &bind_group_layouts.globals,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: path_globals_offset,
-                        size: Some(NonZeroU64::new(globals_size).unwrap()),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &globals_buffer,
-                        offset: gamma_offset,
-                        size: Some(NonZeroU64::new(gamma_size).unwrap()),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: content_mask_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let globals_bind_group = Self::create_globals_bind_group(
+            &device,
+            &bind_group_layouts.globals,
+            &globals_buffer,
+            [0, gamma_offset],
+            &content_mask_buffer,
+            None,
+            "globals_bind_group",
+        );
+        let [gradient_globals_bind_group, path_globals_bind_group] =
+            Self::create_gradient_globals_bind_groups(
+                &device,
+                &bind_group_layouts.gradient_globals,
+                &globals_buffer,
+                [path_globals_offset, gamma_offset],
+                &content_mask_buffer,
+                None,
+            );
 
         let adapter_info = context.adapter.get_info();
 
@@ -900,10 +870,12 @@ impl WgpuRenderer {
             blur_params_extra: RefCell::new(Vec::new()),
             globals_buffer,
             globals_bind_group,
+            gradient_globals_bind_group,
             path_globals_bind_group,
             content_mask_buffer,
             content_mask_capacity,
             content_mask_uploaded: None,
+            gradient_stops_buffer: None,
             instance_buffer,
             path_targets: Default::default(),
             scene_color_texture: None,
@@ -952,47 +924,139 @@ impl WgpuRenderer {
         })
     }
 
-    fn create_bind_group_layouts(device: &wgpu::Device) -> WgpuBindGroupLayouts {
-        let globals =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("globals_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: NonZeroU64::new(
-                                std::mem::size_of::<GlobalParams>() as u64
-                            ),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: NonZeroU64::new(
-                                std::mem::size_of::<GammaParams>() as u64
-                            ),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+    fn create_globals_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals_buffer: &wgpu::Buffer,
+        [globals_offset, gamma_offset]: [u64; 2],
+        content_mask_buffer: &wgpu::Buffer,
+        gradient_stops: Option<wgpu::BindingResource<'_>>,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 4]> = smallvec::smallvec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: globals_buffer,
+                    offset: globals_offset,
+                    size: NonZeroU64::new(std::mem::size_of::<GlobalParams>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: globals_buffer,
+                    offset: gamma_offset,
+                    size: NonZeroU64::new(std::mem::size_of::<GammaParams>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: content_mask_buffer.as_entire_binding(),
+            },
+        ];
+        if let Some(resource) = gradient_stops {
+            entries.push(wgpu::BindGroupEntry {
+                binding: interface::GRADIENT_STOPS_BINDING,
+                resource,
             });
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &entries,
+        })
+    }
+
+    fn create_gradient_globals_bind_groups(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals_buffer: &wgpu::Buffer,
+        [path_globals_offset, gamma_offset]: [u64; 2],
+        content_mask_buffer: &wgpu::Buffer,
+        gradient_stops_buffer: Option<&wgpu::Buffer>,
+    ) -> [wgpu::BindGroup; 2] {
+        let gradient_stops = || match gradient_stops_buffer {
+            Some(buffer) => buffer.as_entire_binding(),
+            None => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: content_mask_buffer,
+                offset: 0,
+                size: NonZeroU64::new(GRADIENT_STOP_STRIDE),
+            }),
+        };
+        [
+            Self::create_globals_bind_group(
+                device,
+                layout,
+                globals_buffer,
+                [0, gamma_offset],
+                content_mask_buffer,
+                Some(gradient_stops()),
+                "gradient_globals_bind_group",
+            ),
+            Self::create_globals_bind_group(
+                device,
+                layout,
+                globals_buffer,
+                [path_globals_offset, gamma_offset],
+                content_mask_buffer,
+                Some(gradient_stops()),
+                "path_globals_bind_group",
+            ),
+        ]
+    }
+
+    fn create_bind_group_layouts(device: &wgpu::Device) -> WgpuBindGroupLayouts {
+        let global_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<GlobalParams>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<GammaParams>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: interface::GRADIENT_STOPS_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(GRADIENT_STOP_STRIDE),
+                },
+                count: None,
+            },
+        ];
+        let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals_layout"),
+            entries: &global_entries[..3],
+        });
+        let gradient_globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gradient_globals_layout"),
+            entries: &global_entries,
+        });
 
         let storage_buffer_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1112,6 +1176,7 @@ impl WgpuRenderer {
 
         WgpuBindGroupLayouts {
             globals,
+            gradient_globals,
             instances,
             instances_with_texture,
             surfaces,
@@ -1237,7 +1302,7 @@ impl WgpuRenderer {
             "quads",
             "quad_vertex",
             "quad_fragment",
-            &layouts.globals,
+            &layouts.gradient_globals,
             &layouts.instances,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -1249,7 +1314,7 @@ impl WgpuRenderer {
             "smoothed_quads",
             "vertex_smoothed_quad",
             "fragment_smoothed_quad",
-            &layouts.globals,
+            &layouts.gradient_globals,
             &layouts.instances,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -1261,7 +1326,7 @@ impl WgpuRenderer {
             "shadows",
             "shadow_vertex",
             "shadow_fragment",
-            &layouts.globals,
+            &layouts.gradient_globals,
             &layouts.instances,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -1273,7 +1338,7 @@ impl WgpuRenderer {
             "smoothed_shadows",
             "vertex_smoothed_shadow",
             "fragment_smoothed_shadow",
-            &layouts.globals,
+            &layouts.gradient_globals,
             &layouts.instances,
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
@@ -1285,7 +1350,7 @@ impl WgpuRenderer {
             "path_rasterization",
             "path_rasterization_vertex",
             "path_rasterization_fragment",
-            &layouts.globals,
+            &layouts.gradient_globals,
             &layouts.instances,
             wgpu::PrimitiveTopology::TriangleList,
             &[Some(wgpu::ColorTargetState {
@@ -1845,6 +1910,13 @@ impl WgpuRenderer {
             }
         };
 
+        let mask_stride = std::mem::size_of::<ContentMask<ScaledPixels>>() as u64;
+        let mask_bytes = (scene.mask_chains.len().max(1) as u64) * mask_stride;
+        let gradient_bytes = std::mem::size_of_val(scene.gradient_stops.as_slice()) as u64;
+        if !self.ensure_scene_buffer_capacity(mask_bytes, gradient_bytes) {
+            return false;
+        }
+
         let use_offscreen = hgpui_render::needs_sampleable_root(scene);
         if use_offscreen {
             self.ensure_scene_color();
@@ -1920,9 +1992,6 @@ impl WgpuRenderer {
         // Upload this frame's content-mask chains. The arena is indexed by every primitive's
         // `mask_chain` field; it must be in place before the render pass records any draws.
         {
-            let mask_stride = std::mem::size_of::<ContentMask<ScaledPixels>>() as u64;
-            let required = (scene.mask_chains.len().max(1) as u64) * mask_stride;
-            self.ensure_content_mask_capacity(required);
             let fingerprint = scene.mask_chains_fingerprint();
             let uploaded = (fingerprint, scene.mask_chains.len());
             let resources = self.resources_mut();
@@ -1935,6 +2004,13 @@ impl WgpuRenderer {
                 }
                 resources.content_mask_uploaded = Some(uploaded);
             }
+        }
+
+        if !scene.gradient_stops.is_empty() {
+            let resources = self.resources();
+            let buffer = resources.gradient_stops_buffer.as_ref().unwrap();
+            let data = unsafe { Self::instance_bytes(&scene.gradient_stops) };
+            resources.queue.write_buffer(buffer, 0, data);
         }
 
         // Create viewport bounds for frustum culling (in ScaledPixels, which are device pixels)
@@ -2338,34 +2414,50 @@ impl WgpuRenderer {
 
     fn draw_quads(
         &self,
-        quads: &[Quad],
+        quads: &[Quad<GpuBackground>],
         smoothed: bool,
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
         let data = unsafe { Self::instance_bytes(quads) };
+        let resources = self.resources();
         let pipeline = if smoothed {
-            &self.resources().pipelines.smoothed_quads
+            &resources.pipelines.smoothed_quads
         } else {
-            &self.resources().pipelines.quads
+            &resources.pipelines.quads
         };
-        self.draw_instances(data, quads.len() as u32, pipeline, instance_offset, pass)
+        self.draw_instances(
+            data,
+            quads.len() as u32,
+            pipeline,
+            &resources.gradient_globals_bind_group,
+            instance_offset,
+            pass,
+        )
     }
 
     fn draw_shadows(
         &self,
-        shadows: &[Shadow],
+        shadows: &[Shadow<GpuBackground>],
         smoothed: bool,
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
         let data = unsafe { Self::instance_bytes(shadows) };
+        let resources = self.resources();
         let pipeline = if smoothed {
-            &self.resources().pipelines.smoothed_shadows
+            &resources.pipelines.smoothed_shadows
         } else {
-            &self.resources().pipelines.shadows
+            &resources.pipelines.shadows
         };
-        self.draw_instances(data, shadows.len() as u32, pipeline, instance_offset, pass)
+        self.draw_instances(
+            data,
+            shadows.len() as u32,
+            pipeline,
+            &resources.gradient_globals_bind_group,
+            instance_offset,
+            pass,
+        )
     }
 
     fn draw_underlines(
@@ -2375,7 +2467,15 @@ impl WgpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
         let data = unsafe { Self::instance_bytes(underlines) };
-        self.draw_instances(data, underlines.len() as u32, &self.resources().pipelines.underlines, instance_offset, pass)
+        let resources = self.resources();
+        self.draw_instances(
+            data,
+            underlines.len() as u32,
+            &resources.pipelines.underlines,
+            &resources.globals_bind_group,
+            instance_offset,
+            pass,
+        )
     }
 
     fn draw_monochrome_sprites(
@@ -2982,6 +3082,7 @@ impl WgpuRenderer {
         data: &[u8],
         instance_count: u32,
         pipeline: &wgpu::RenderPipeline,
+        globals_bind_group: &wgpu::BindGroup,
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
@@ -3003,7 +3104,7 @@ impl WgpuRenderer {
                 }],
             });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+        pass.set_bind_group(0, globals_bind_group, &[]);
         pass.set_bind_group(1, &bind_group, &[]);
         pass.draw(0..4, 0..instance_count);
         // One batched draw call regardless of instance count.
@@ -3066,7 +3167,7 @@ impl WgpuRenderer {
 
     fn draw_paths_from_intermediate(
         &self,
-        paths: &[Path<ScaledPixels>],
+        paths: &[Path<ScaledPixels, GpuBackground>],
         target: PathTarget,
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
@@ -3105,7 +3206,7 @@ impl WgpuRenderer {
     fn draw_paths_to_intermediate(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        paths: &[Path<ScaledPixels>],
+        paths: &[Path<ScaledPixels, GpuBackground>],
         target: PathTarget,
         instance_offset: &mut u64,
     ) -> bool {
@@ -3170,93 +3271,74 @@ impl WgpuRenderer {
         true
     }
 
-    /// Grows the content-mask chain arena when a frame needs more masks than the current buffer
-    /// holds. Both globals bind groups reference the buffer, so they are rebuilt around the new
-    /// allocation.
-    fn ensure_content_mask_capacity(&mut self, required: u64) {
-        let current = match self.resources.as_ref() {
-            Some(resources) => resources.content_mask_capacity,
-            None => return,
-        };
-        if current >= required {
-            return;
-        }
-        let new_capacity = required.next_power_of_two().max(64 * 48);
-        log::info!("increased content-mask buffer size to {}", new_capacity);
-
-        let globals_size = std::mem::size_of::<GlobalParams>() as u64;
-        let gamma_size = std::mem::size_of::<GammaParams>() as u64;
+    /// Grows the frame-wide arenas and rebinds the groups that reference either new buffer.
+    fn ensure_scene_buffer_capacity(&mut self, mask_bytes: u64, gradient_bytes: u64) -> bool {
         let path_globals_offset = self.path_globals_offset;
         let gamma_offset = self.gamma_offset;
 
         let resources = self.resources_mut();
-        let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("content_mask_buffer"),
-            size: new_capacity,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let globals_bind_group = resources
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("globals_bind_group"),
-                layout: &resources.bind_group_layouts.globals,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &resources.globals_buffer,
-                            offset: 0,
-                            size: Some(NonZeroU64::new(globals_size).unwrap()),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &resources.globals_buffer,
-                            offset: gamma_offset,
-                            size: Some(NonZeroU64::new(gamma_size).unwrap()),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: buffer.as_entire_binding(),
-                    },
-                ],
-            });
-        let path_globals_bind_group = resources
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("path_globals_bind_group"),
-                layout: &resources.bind_group_layouts.globals,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &resources.globals_buffer,
-                            offset: path_globals_offset,
-                            size: Some(NonZeroU64::new(globals_size).unwrap()),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &resources.globals_buffer,
-                            offset: gamma_offset,
-                            size: Some(NonZeroU64::new(gamma_size).unwrap()),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: buffer.as_entire_binding(),
-                    },
-                ],
-            });
-        resources.content_mask_buffer = buffer;
-        resources.content_mask_capacity = new_capacity;
-        resources.content_mask_uploaded = None;
-        resources.globals_bind_group = globals_bind_group;
-        resources.path_globals_bind_group = path_globals_bind_group;
+        let grow_masks = mask_bytes > resources.content_mask_capacity;
+        let gradient_capacity = resources
+            .gradient_stops_buffer
+            .as_ref()
+            .map_or(0, wgpu::Buffer::size);
+        let grow_gradients = gradient_bytes > gradient_capacity;
+        if !grow_masks && !grow_gradients {
+            return true;
+        }
+
+        if grow_gradients {
+            let limits = resources.device.limits();
+            let limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+            if gradient_bytes > limit {
+                log::error!(
+                    "gradient-stop arena requires {gradient_bytes} bytes, device supports {limit}"
+                );
+                return false;
+            }
+            let capacity = gradient_bytes.next_power_of_two().min(limit);
+            resources.gradient_stops_buffer =
+                Some(resources.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gradient_stops_buffer"),
+                    size: capacity,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+
+        if grow_masks {
+            let capacity = mask_bytes.next_power_of_two().max(64 * 48);
+            log::info!("increased content-mask buffer size to {capacity}");
+            resources.content_mask_buffer =
+                resources.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("content_mask_buffer"),
+                    size: capacity,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            resources.content_mask_capacity = capacity;
+            resources.content_mask_uploaded = None;
+            resources.globals_bind_group = Self::create_globals_bind_group(
+                &resources.device,
+                &resources.bind_group_layouts.globals,
+                &resources.globals_buffer,
+                [0, gamma_offset],
+                &resources.content_mask_buffer,
+                None,
+                "globals_bind_group",
+            );
+        }
+
+        [resources.gradient_globals_bind_group, resources.path_globals_bind_group] =
+            Self::create_gradient_globals_bind_groups(
+                &resources.device,
+                &resources.bind_group_layouts.gradient_globals,
+                &resources.globals_buffer,
+                [path_globals_offset, gamma_offset],
+                &resources.content_mask_buffer,
+                resources.gradient_stops_buffer.as_ref(),
+            );
+        true
     }
 
     fn grow_instance_buffer(&mut self) {

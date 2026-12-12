@@ -16,9 +16,9 @@ use hgpui_render::filter_matrix::{
 };
 use hgpui_render::abi::{BlurUniforms as BlurUniform, FontRasterizationUniforms, GlobalUniforms, SurfaceUniforms};
 use hgpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, Corners, DevicePixels, FilterBoundary,
-    MonochromeSprite, PaintSurface, Path, Point, PolychromeSprite, PrimitiveBatch, Quad,
-    ScaledFilter, ScaledPixels, Scene, Shadow, Size, Surface, Underline, point, size,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, FilterBoundary, GpuBackground,
+    LinearColorStop, MonochromeSprite, PaintSurface, Path, Point, PolychromeSprite, PrimitiveBatch,
+    Quad, ScaledFilter, ScaledPixels, Scene, Shadow, Size, Surface, Underline, point, size,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -76,6 +76,32 @@ impl Default for InstanceBufferPool {
 pub(crate) struct InstanceBuffer {
     metal_buffer: metal::Buffer,
     size: usize,
+    gradient_stops_bytes: usize,
+}
+
+impl InstanceBuffer {
+    /// Store stops at offset zero for Metal's binding alignment; draw batches align their
+    /// instance data after this prefix. The normal flush covers both, and the pool recycles
+    /// the buffer only after the submission completes.
+    fn upload_gradient_stops(&mut self, stops: &[LinearColorStop]) -> Result<usize> {
+        let byte_len = mem::size_of_val(stops);
+        anyhow::ensure!(
+            byte_len <= self.size,
+            "gradient stop arena ({byte_len} bytes) exceeds instance buffer ({} bytes)",
+            self.size,
+        );
+        if byte_len != 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    stops.as_ptr().cast::<u8>(),
+                    self.metal_buffer.contents().cast::<u8>(),
+                    byte_len,
+                );
+            }
+        }
+        self.gradient_stops_bytes = byte_len;
+        Ok(byte_len)
+    }
 }
 
 impl InstanceBufferPool {
@@ -104,6 +130,7 @@ impl InstanceBufferPool {
         InstanceBuffer {
             metal_buffer: buffer,
             size: self.buffer_size,
+            gradient_stops_bytes: 0,
         }
     }
 
@@ -1000,6 +1027,7 @@ impl MetalRenderer {
         texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
+        let mut instance_offset = instance_buffer.upload_gradient_stops(&scene.gradient_stops)?;
         self.upload_content_masks(&scene.mask_chains, scene.mask_chains_fingerprint());
         let use_offscreen = hgpui_render::needs_sampleable_root(scene);
         if use_offscreen {
@@ -1024,7 +1052,6 @@ impl MetalRenderer {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.opaque { 1. } else { 0. };
-        let mut instance_offset = 0;
 
         // A sampled root is needed for backdrops, not for isolated content groups. Owned
         // handles avoid borrowing `self` across draws into the selected targets.
@@ -1627,9 +1654,24 @@ impl MetalRenderer {
         );
     }
 
+    fn bind_gradient_stops(
+        &self,
+        encoder: &metal::RenderCommandEncoderRef,
+        instance_buffer: &InstanceBuffer,
+    ) {
+        let buffer = if instance_buffer.gradient_stops_bytes == 0 {
+            // Solid and inline two-stop paints never index the arena, but Metal still needs
+            // a bound buffer for these fragment entry points.
+            &self.mask_buffer
+        } else {
+            &instance_buffer.metal_buffer
+        };
+        encoder.set_fragment_buffer(interface::GRADIENT_STOPS_MSL_BUFFER.into(), Some(buffer), 0);
+    }
+
     fn draw_paths_to_intermediate(
         &self,
-        paths: &[Path<ScaledPixels>],
+        paths: &[Path<ScaledPixels, GpuBackground>],
         target: PathTarget,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
@@ -1662,6 +1704,7 @@ impl MetalRenderer {
         let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
         command_encoder.set_render_pipeline_state(&self.paths_rasterization_pipeline_state);
         bind_global_uniforms(command_encoder, viewport_size, &self.mask_buffer);
+        self.bind_gradient_stops(command_encoder, instance_buffer);
 
         align_offset(instance_offset);
         let mut vertices = Vec::new();
@@ -1707,7 +1750,7 @@ impl MetalRenderer {
 
     fn draw_shadows(
         &self,
-        shadows: &[Shadow],
+        shadows: &[Shadow<GpuBackground>],
         smoothed: bool,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
@@ -1726,6 +1769,7 @@ impl MetalRenderer {
         };
         command_encoder.set_render_pipeline_state(pipeline);
         bind_global_uniforms(command_encoder, viewport_size, &self.mask_buffer);
+        self.bind_gradient_stops(command_encoder, instance_buffer);
         command_encoder.set_vertex_buffer(
             ShadowInputIndex::Shadows as u64,
             Some(&instance_buffer.metal_buffer),
@@ -1767,7 +1811,7 @@ impl MetalRenderer {
 
     fn draw_quads(
         &self,
-        quads: &[Quad],
+        quads: &[Quad<GpuBackground>],
         smoothed: bool,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
@@ -1786,6 +1830,7 @@ impl MetalRenderer {
         };
         command_encoder.set_render_pipeline_state(pipeline);
         bind_global_uniforms(command_encoder, viewport_size, &self.mask_buffer);
+        self.bind_gradient_stops(command_encoder, instance_buffer);
         command_encoder.set_vertex_buffer(
             QuadInputIndex::Quads as u64,
             Some(&instance_buffer.metal_buffer),
@@ -1823,7 +1868,7 @@ impl MetalRenderer {
 
     fn draw_paths_from_intermediate(
         &self,
-        paths: &[Path<ScaledPixels>],
+        paths: &[Path<ScaledPixels, GpuBackground>],
         target: PathTarget,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,

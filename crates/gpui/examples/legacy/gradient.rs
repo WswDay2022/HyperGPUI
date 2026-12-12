@@ -93,32 +93,41 @@ impl Render for GradientViewer {
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             45.,
-                            linear_color_stop(hgpui::red(), 0.),
-                            linear_color_stop(hgpui::blue(), 1.),
+                            [
+                                linear_color_stop(hgpui::red(), 0.),
+                                linear_color_stop(hgpui::yellow(), 0.5),
+                                linear_color_stop(hgpui::blue(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     )
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             135.,
-                            linear_color_stop(hgpui::red(), 0.),
-                            linear_color_stop(hgpui::green(), 1.),
+                            [
+                                linear_color_stop(hgpui::red(), 0.),
+                                linear_color_stop(hgpui::green(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     )
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             225.,
-                            linear_color_stop(hgpui::green(), 0.),
-                            linear_color_stop(hgpui::blue(), 1.),
+                            [
+                                linear_color_stop(hgpui::green(), 0.),
+                                linear_color_stop(hgpui::blue(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     )
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             315.,
-                            linear_color_stop(hgpui::green(), 0.),
-                            linear_color_stop(hgpui::yellow(), 1.),
+                            [
+                                linear_color_stop(hgpui::green(), 0.),
+                                linear_color_stop(hgpui::yellow(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     ),
@@ -133,32 +142,40 @@ impl Render for GradientViewer {
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             0.,
-                            linear_color_stop(hgpui::red(), 0.),
-                            linear_color_stop(hgpui::white(), 1.),
+                            [
+                                linear_color_stop(hgpui::red(), 0.),
+                                linear_color_stop(hgpui::white(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     )
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             90.,
-                            linear_color_stop(hgpui::blue(), 0.),
-                            linear_color_stop(hgpui::white(), 1.),
+                            [
+                                linear_color_stop(hgpui::blue(), 0.),
+                                linear_color_stop(hgpui::white(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     )
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             180.,
-                            linear_color_stop(hgpui::green(), 0.),
-                            linear_color_stop(hgpui::white(), 1.),
+                            [
+                                linear_color_stop(hgpui::green(), 0.),
+                                linear_color_stop(hgpui::white(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     )
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             360.,
-                            linear_color_stop(hgpui::yellow(), 0.),
-                            linear_color_stop(hgpui::white(), 1.),
+                            [
+                                linear_color_stop(hgpui::yellow(), 0.),
+                                linear_color_stop(hgpui::white(), 1.),
+                            ],
                         )
                         .color_space(color_space)),
                     ),
@@ -166,16 +183,20 @@ impl Render for GradientViewer {
             .child(
                 div().flex_1().rounded_xl().background(linear_gradient(
                     0.,
-                    linear_color_stop(hgpui::green(), 0.05),
-                    linear_color_stop(hgpui::yellow(), 0.95),
+                    [
+                        linear_color_stop(hgpui::green(), 0.05),
+                        linear_color_stop(hgpui::yellow(), 0.95),
+                    ],
                 )
                 .color_space(color_space)),
             )
             .child(
                 div().flex_1().rounded_xl().background(linear_gradient(
                     90.,
-                    linear_color_stop(hgpui::blue(), 0.05),
-                    linear_color_stop(hgpui::red(), 0.95),
+                    [
+                        linear_color_stop(hgpui::blue(), 0.05),
+                        linear_color_stop(hgpui::red(), 0.95),
+                    ],
                 )
                 .color_space(color_space)),
             )
@@ -188,8 +209,10 @@ impl Render for GradientViewer {
                         div().flex().flex_1().gap_3().child(
                             div().flex_1().rounded_xl().background(linear_gradient(
                                 90.,
-                                linear_color_stop(hgpui::blue(), 0.5),
-                                linear_color_stop(hgpui::red(), 0.5),
+                                [
+                                    linear_color_stop(hgpui::blue(), 0.5),
+                                    linear_color_stop(hgpui::red(), 0.5),
+                                ],
                             )
                             .color_space(color_space)),
                         ),
@@ -197,8 +220,10 @@ impl Render for GradientViewer {
                     .child(
                         div().flex_1().rounded_xl().background(linear_gradient(
                             180.,
-                            linear_color_stop(hgpui::green(), 0.),
-                            linear_color_stop(hgpui::blue(), 0.5),
+                            [
+                                linear_color_stop(hgpui::green(), 0.),
+                                linear_color_stop(hgpui::blue(), 0.5),
+                            ],
                         )
                         .color_space(color_space)),
                     ),
@@ -232,8 +257,10 @@ impl Render for GradientViewer {
                         path,
                         linear_gradient(
                             180.,
-                            linear_color_stop(hgpui::red(), 0.),
-                            linear_color_stop(hgpui::blue(), 1.),
+                            [
+                                linear_color_stop(hgpui::red(), 0.),
+                                linear_color_stop(hgpui::blue(), 1.),
+                            ],
                         )
                         .color_space(color_space),
                     );

@@ -164,7 +164,7 @@ fn path_msaa_target_size_hardware_timing() -> Result<()> {
         [(16.25, 16.25), (48.25, 16.25), (16.25, 48.25)].map(|(x, y)| PathRasterizationSprite {
             xy_position: point(ScaledPixels(x), ScaledPixels(y)),
             curve_position: point(0.0, 0.0),
-            color: Background::from(rgb(0xff0000)),
+            color: Background::from(rgb(0xff0000)).gpu_inline(),
             bounds: path_bounds,
             content_mask: path_bounds,
             mask_chain: 0,
@@ -303,8 +303,8 @@ fn compact_path_batch_hardware_timing() -> Result<()> {
     path.line_to(point(start.x + px(32.0), start.y));
     path.line_to(point(start.x, start.y + px(32.0)));
     let mut path = path.scale(1.0);
-    path.color = Background::from(rgb(0xff0000));
     path.content_mask.bounds = path.bounds;
+    let path = path.into_gpu(Background::from(rgb(0xff0000)).gpu_inline());
     let plans = [
         Plan::full(scene),
         Plan::for_paths(scene, slice::from_ref(&path)),
@@ -474,12 +474,14 @@ fn compact_path_targets_match_full_rendering() -> Result<()> {
         };
         path.mask_chain = if masked { 1 << 24 } else { 0 };
         path.order = order;
-        path.color = linear_gradient(
+        let paint = linear_gradient(
             37.0,
-            linear_color_stop(hsla(0.0, 1.0, 0.5, 0.85), 0.0),
-            linear_color_stop(hsla(0.6, 1.0, 0.5, 0.55), 1.0),
+            [
+                linear_color_stop(hsla(0.0, 1.0, 0.5, 0.85), 0.0),
+                linear_color_stop(hsla(0.6, 1.0, 0.5, 0.55), 1.0),
+            ],
         );
-        path
+        path.into_gpu(paint.gpu_inline())
     };
     let batches = [
         vec![make_path(298.2, 192.4, 82.7, 77.6, true, 1)],

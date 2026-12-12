@@ -1,6 +1,6 @@
 //! Bounded per-batch path attachments. Only the attachment and UVs are local;
 //! paint, clipping and final composition retain the original scene coordinates.
-use hgpui::{Bounds, Path, PathVertex, ScaledPixels};
+use hgpui::{Bounds, GpuBackground, Path, PathVertex, ScaledPixels};
 
 use crate::abi::{PathRasterizationVertex, PathSprite};
 
@@ -27,7 +27,7 @@ impl PathTarget {
     }
 
     /// Select an attachment from the raster geometry visible inside the window.
-    pub fn for_paths(viewport: [u32; 2], paths: &[Path<ScaledPixels>]) -> Self {
+    pub fn for_paths<B>(viewport: [u32; 2], paths: &[Path<ScaledPixels, B>]) -> Self {
         // Do not add a second clip plane inside a path that already carries a clip mask.
         // Its unclipped vertex bounds guard the original triangle interpolation at that mask.
         Self::for_bounds(viewport, paths.iter().map(|path| path.bounds))
@@ -88,7 +88,7 @@ impl PathTarget {
 
     pub fn vertex(
         self,
-        path: &Path<ScaledPixels>,
+        path: &Path<ScaledPixels, GpuBackground>,
         vertex: &PathVertex<ScaledPixels>,
     ) -> PathRasterizationVertex {
         PathRasterizationVertex {

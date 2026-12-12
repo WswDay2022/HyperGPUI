@@ -135,6 +135,12 @@ pub const CONTENT_MASKS_TEXTURE_REGISTER: u32 = 5;
 /// MSL buffer slot for the same arena. 0/1 are globals + font uniforms, 2 is the per-draw
 /// instance buffer, 3 holds array sizes; 4 is free.
 pub const CONTENT_MASKS_MSL_BUFFER: u8 = 4;
+/// Group-0 read-only storage binding for the frame-wide linear gradient stop arena.
+pub const GRADIENT_STOPS_BINDING: u32 = 3;
+/// HLSL texture register for the gradient stop arena.
+pub const GRADIENT_STOPS_TEXTURE_REGISTER: u32 = 6;
+/// MSL buffer slot for the gradient stop arena.
+pub const GRADIENT_STOPS_MSL_BUFFER: u8 = 5;
 
 macro_rules! buffer_data {
     ($($rust:ty => $wgsl:literal),* $(,)?) => {
@@ -151,8 +157,9 @@ buffer_data! {
     FontRasterizationUniforms => "FontRasterizationUniforms",
     SurfaceUniforms => "SurfaceUniforms",
     BlurUniforms => "BlurUniforms",
-    hgpui::Quad => "Quad",
-    hgpui::Shadow => "Shadow",
+    hgpui::Quad<hgpui::GpuBackground> => "Quad",
+    hgpui::Shadow<hgpui::GpuBackground> => "Shadow",
+    hgpui::LinearColorStop => "LinearColorStop",
     hgpui::Underline => "Underline",
     hgpui::MonochromeSprite => "MonochromeSprite",
     hgpui::SubpixelSprite => "SubpixelSprite",
@@ -162,8 +169,9 @@ buffer_data! {
 }
 
 pub const SCENE_STORAGE_ABI: &[StorageAbi] = &[
-    storage_abi::<hgpui::Quad>(),
-    storage_abi::<hgpui::Shadow>(),
+    storage_abi::<hgpui::Quad<hgpui::GpuBackground>>(),
+    storage_abi::<hgpui::Shadow<hgpui::GpuBackground>>(),
+    storage_abi::<hgpui::LinearColorStop>(),
     storage_abi::<hgpui::Underline>(),
     storage_abi::<hgpui::MonochromeSprite>(),
     storage_abi::<hgpui::SubpixelSprite>(),
@@ -190,8 +198,8 @@ macro_rules! layout {
     };
 }
 
-/// Mirror of `hgpui::Background` used only for layout introspection; the real fields are
-/// crate-private in `hgpui`, but the layout is part of the GPU ABI.
+/// Mirrors of `hgpui::SceneHsla` and `hgpui::GpuBackground` for layout introspection;
+/// their fields are not accessible outside `hgpui`.
 #[repr(C)]
 pub struct AbiHsla {
     h: f32,
@@ -201,21 +209,15 @@ pub struct AbiHsla {
 }
 
 #[repr(C)]
-pub struct AbiLinearColorStop {
-    color: AbiHsla,
-    percentage: f32,
-}
-
-#[repr(C)]
 pub struct AbiBackground {
     tag: u32,
     color_space: u32,
-    solid: AbiHsla,
+    solid: hgpui::SceneHsla,
     gradient_angle_or_pattern_height: f32,
-    colors: [AbiLinearColorStop; 2],
+    colors: [hgpui::LinearColorStop; 2],
     radial_center_y: f32,
-    radial_size: u32,
-    conic_center_x: f32,
+    radial_size_or_stop_offset: u32,
+    conic_center_x_bits_or_stop_count: u32,
 }
 
 #[doc(hidden)]
@@ -223,11 +225,13 @@ pub const SCENE_BUFFER_LAYOUTS: &[SceneBufferLayout] = &[
     layout!(hgpui::Bounds<hgpui::ScaledPixels>, "Bounds", origin, size),
     layout!(hgpui::Corners<hgpui::ScaledPixels>, "Corners", top_left, top_right, bottom_right, bottom_left),
     layout!(hgpui::Edges<hgpui::ScaledPixels>, "Edges", top, right, bottom, left),
-    layout!(AbiBackground, "Background", tag, color_space, solid, gradient_angle_or_pattern_height, colors, radial_center_y, radial_size, conic_center_x),
+    layout!(AbiHsla, "Hsla", h, s, l, a),
+    layout!(hgpui::LinearColorStop, "LinearColorStop", color, percentage),
+    layout!(AbiBackground, "Background", tag, color_space, solid, gradient_angle_or_pattern_height, colors, radial_center_y, radial_size_or_stop_offset, conic_center_x_bits_or_stop_count),
     layout!(hgpui::ContentMask<hgpui::ScaledPixels>, "ContentMask", bounds, corner_radii, fade_out),
     layout!(hgpui::TransformationMatrix, "TransformationMatrix", rotation_scale, translation),
-    layout!(hgpui::Quad, "Quad", order, border_style, border_dashed_length, border_dashed_gap, bounds, content_mask, background, border_color, corner_radii, border_widths, corner_smoothing, mask_chain, transformation),
-    layout!(hgpui::Shadow, "Shadow", order, blur_radius, bounds, corner_radii, content_mask, color, element_bounds, element_corner_radii, inset_and_mask_chain, corner_smoothing),
+    layout!(hgpui::Quad<hgpui::GpuBackground>, "Quad", order, border_style, border_dashed_length, border_dashed_gap, bounds, content_mask, background, border_color, corner_radii, border_widths, corner_smoothing, mask_chain, transformation),
+    layout!(hgpui::Shadow<hgpui::GpuBackground>, "Shadow", order, blur_radius, bounds, corner_radii, content_mask, color, element_bounds, element_corner_radii, inset_and_mask_chain, corner_smoothing),
     layout!(hgpui::Underline, "Underline", order, mask_chain, bounds, content_mask, color, thickness, wavy, transformation, padding),
     layout!(hgpui::MonochromeSprite, "MonochromeSprite", order, mask_chain, bounds, content_mask, color, tile, transformation),
     layout!(hgpui::SubpixelSprite, "SubpixelSprite", order, mask_chain, bounds, content_mask, color, tile, transformation),
@@ -246,12 +250,14 @@ pub fn is_scalar_wrapper<T>() -> bool {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<AbiBackground>() == std::mem::size_of::<hgpui::Background>());
-    assert!(std::mem::size_of::<hgpui::Background>() % 8 == 0);
-    assert!(std::mem::size_of::<hgpui::Quad>() == 304);
-    assert!(std::mem::offset_of!(hgpui::Quad, transformation) == 280);
+    assert!(std::mem::size_of::<AbiHsla>() == std::mem::size_of::<hgpui::SceneHsla>());
+    assert!(std::mem::size_of::<hgpui::LinearColorStop>() == 20);
+    assert!(std::mem::size_of::<AbiBackground>() == 80);
+    assert!(std::mem::size_of::<hgpui::GpuBackground>() == 80);
+    assert!(std::mem::size_of::<hgpui::Quad<hgpui::GpuBackground>>() == 304);
+    assert!(std::mem::offset_of!(hgpui::Quad<hgpui::GpuBackground>, transformation) == 280);
     assert!(std::mem::offset_of!(hgpui::TransformationMatrix, translation) == 16);
-    assert!(std::mem::size_of::<hgpui::Shadow>() == 208);
+    assert!(std::mem::size_of::<hgpui::Shadow<hgpui::GpuBackground>>() == 208);
     assert!(std::mem::size_of::<hgpui::Underline>() == 128);
     assert!(std::mem::size_of::<hgpui::MonochromeSprite>() == 144);
     assert!(std::mem::size_of::<hgpui::SubpixelSprite>() == 144);

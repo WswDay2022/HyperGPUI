@@ -462,7 +462,7 @@ impl BoxShadow {
 }
 
 /// A ring's color or gradient.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RingColor {
     /// Use the element's effective text color, matching CSS `currentColor`.
     #[default]
@@ -472,16 +472,16 @@ pub enum RingColor {
 }
 
 impl RingColor {
-    fn resolve(self, current_color: Hsla) -> Background {
+    fn resolve(&self, current_color: Hsla) -> Background {
         match self {
             Self::CurrentColor => current_color.into(),
-            Self::Color(color) => color,
+            Self::Color(color) => color.clone(),
         }
     }
 }
 
 /// A ring around or inside an element.
-#[derive(Refineable, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Refineable, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize)]
 pub struct RingStyle {
     /// The width of the ring. A zero width disables it.
@@ -492,7 +492,7 @@ pub struct RingStyle {
 
 impl RingStyle {
     fn outer_quad(
-        self,
+        &self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
         current_color: Hsla,
@@ -507,7 +507,7 @@ impl RingStyle {
         })
     }
 
-    fn inset_shadow(self, current_color: Hsla) -> Option<BoxShadow> {
+    fn inset_shadow(&self, current_color: Hsla) -> Option<BoxShadow> {
         (self.width > Pixels::ZERO).then(|| {
             BoxShadow::new(px(0.), px(0.), self.color.resolve(current_color))
                 .spread_radius(self.width)
@@ -916,6 +916,7 @@ impl Style {
 
                 if self
                     .border_color
+                    .as_ref()
                     .is_some_and(|background| !background.is_transparent())
                 {
                     min.x += self.border_widths.left.to_pixels(rem_size);
@@ -1009,8 +1010,8 @@ impl Style {
         // and its children together as one group; without a filter it paints directly.
         let paint_box = |window: &mut Window, cx: &mut App| {
             let background_color = self.background.as_ref().and_then(Fill::color);
-            if background_color.is_some_and(|color| !color.is_transparent()) {
-                let mut border_color = match background_color {
+            if background_color.as_ref().is_some_and(|color| !color.is_transparent()) {
+                let mut border_color = match &background_color {
                     Some(color) => match color.tag {
                         BackgroundTag::Solid
                         | BackgroundTag::PatternSlash
@@ -1056,7 +1057,7 @@ impl Style {
 
             if self.is_border_visible() {
                 let border_widths = self.border_widths.to_pixels(rem_size);
-                let border_color = self.border_color.unwrap_or_default();
+                let border_color = self.border_color.clone().unwrap_or_default();
                 let background = border_color.opacity(0.0);
                 window.paint_quad(
                     quad(
@@ -1106,6 +1107,7 @@ impl Style {
 
     fn is_border_visible(&self) -> bool {
         self.border_color
+            .as_ref()
             .is_some_and(|background| !background.is_transparent())
             && self.border_widths.any(|length| !length.is_zero())
     }
@@ -1225,7 +1227,7 @@ impl Fill {
     /// If the fill is not a solid color, this method returns `None`.
     pub fn color(&self) -> Option<Background> {
         match self {
-            Fill::Color(color) => Some(*color),
+            Fill::Color(color) => Some(color.clone()),
         }
     }
 }
@@ -1910,8 +1912,7 @@ mod tests {
     fn ring_gradient() -> Background {
         crate::linear_gradient(
             90.,
-            crate::linear_color_stop(red(), 0.),
-            crate::linear_color_stop(blue(), 1.),
+            [crate::linear_color_stop(red(), 0.), crate::linear_color_stop(blue(), 1.)],
         )
     }
 
@@ -1953,7 +1954,7 @@ mod tests {
         assert_eq!(style.box_shadow, vec![drop_shadow]);
 
         let gradient = ring_gradient();
-        style.refine(&StyleRefinement::default().ring_color(gradient));
+        style.refine(&StyleRefinement::default().ring_color(gradient.clone()));
         assert_eq!(
             style
                 .ring
@@ -1980,7 +1981,7 @@ mod tests {
         style.refine(
             &StyleRefinement::default()
                 .inset_ring(px(1.))
-                .inset_ring_color(gradient),
+                .inset_ring_color(gradient.clone()),
         );
         style.refine(&StyleRefinement::default().inset_ring_4());
 

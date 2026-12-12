@@ -3,7 +3,7 @@
 //! The scene primitives themselves live in `hgpui::scene` and are uploaded directly; these
 //! helper types cover the renderer-local payloads that used to be duplicated in every backend.
 
-use hgpui::{Background, Bounds, Point, ScaledPixels};
+use hgpui::{Bounds, GpuBackground, Point, ScaledPixels};
 
 /// Per-frame globals shared by every pipeline.
 #[repr(C)]
@@ -44,7 +44,7 @@ pub struct PathSprite {
 pub struct PathRasterizationVertex {
     pub xy_position: Point<ScaledPixels>,
     pub curve_position: Point<f32>,
-    pub color: Background,
+    pub color: GpuBackground,
     /// The path's own bounds: the gradient box.
     pub bounds: Bounds<ScaledPixels>,
     /// The content mask's bounds, used for clip distances and the legacy fallback.

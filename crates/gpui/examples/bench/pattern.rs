@@ -90,8 +90,10 @@ impl Render for PatternExample {
                     .h(px(40.0))
                     .background(linear_gradient(
                         45.,
-                        linear_color_stop(hgpui::red(), 0.),
-                        linear_color_stop(hgpui::blue(), 1.),
+                        [
+                            linear_color_stop(hgpui::red(), 0.),
+                            linear_color_stop(hgpui::blue(), 1.),
+                        ],
                     )),
             )
     }

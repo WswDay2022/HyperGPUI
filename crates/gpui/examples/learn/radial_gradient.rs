@@ -193,7 +193,7 @@ fn value_ramp_card(label: &'static str, radial: bool) -> impl IntoElement {
     let background = if radial {
         radial_gradient(point(0.5, 0.5), gray25, white).radial_shape(RadialShape::Circle)
     } else {
-        linear_gradient(90.0, gray25, white)
+        linear_gradient(90.0, [gray25, white])
     };
 
     div()

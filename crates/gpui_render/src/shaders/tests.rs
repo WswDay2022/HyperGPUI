@@ -57,6 +57,63 @@ fn shader_interface_matches_generated_sources() {
     assert_eq!(quad::QUADS.binding(), interface::DATA_BUFFER_BINDING);
 }
 
+#[test]
+fn gradient_stop_arena_matches_shader_storage_contract() {
+    let module = naga::front::wgsl::parse_str(crate::artifacts::BASE_WGSL).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+    let (handle, arena) = module
+        .global_variables
+        .iter()
+        .find(|(_, variable)| variable.name.as_deref() == Some("GRADIENT_STOPS"))
+        .expect("missing gradient stop arena");
+    assert_eq!(
+        arena.binding,
+        Some(naga::ResourceBinding {
+            group: interface::GLOBAL_BIND_GROUP,
+            binding: interface::GRADIENT_STOPS_BINDING,
+        }),
+    );
+    assert_eq!(
+        arena.space,
+        naga::AddressSpace::Storage {
+            access: naga::StorageAccess::LOAD,
+        },
+    );
+    let naga::TypeInner::Array {
+        base,
+        size: naga::ArraySize::Dynamic,
+        stride,
+    } = module.types[arena.ty].inner
+    else {
+        panic!("gradient stop arena must be a runtime-sized array");
+    };
+    let abi = interface::storage_abi::<hgpui::LinearColorStop>();
+    assert_eq!(module.types[base].name.as_deref(), Some(abi.wgsl_type));
+    assert_eq!(stride as usize, abi.rust_stride);
+
+    for (index, entry) in module.entry_points.iter().enumerate() {
+        let reads_stops = matches!(
+            entry.name.as_str(),
+            "quad_fragment"
+                | "fragment_smoothed_quad"
+                | "shadow_fragment"
+                | "fragment_smoothed_shadow"
+                | "path_rasterization_fragment"
+        );
+        assert_eq!(
+            !info.get_entry_point(index)[handle].is_empty(),
+            reads_stops,
+            "unexpected stop arena usage in {}",
+            entry.name,
+        );
+    }
+}
+
 fn vertex_output_shape(module: &naga::Module, entry_name: &str) -> (usize, u32) {
     let entry = module
         .entry_points
@@ -108,8 +165,16 @@ fn ordinary_vertex_interfaces_stay_within_compact_budgets() {
 fn scene_instance_storage_sizes_are_bounded() {
     // Budgets include the local transform matrices and the upstream dash/smoothing fields.
     for (name, actual, maximum) in [
-        ("Quad", std::mem::size_of::<hgpui::Quad>(), 304),
-        ("Shadow", std::mem::size_of::<hgpui::Shadow>(), 208),
+        (
+            "Quad",
+            std::mem::size_of::<hgpui::Quad<hgpui::GpuBackground>>(),
+            304,
+        ),
+        (
+            "Shadow",
+            std::mem::size_of::<hgpui::Shadow<hgpui::GpuBackground>>(),
+            208,
+        ),
         (
             "PolychromeSprite",
             std::mem::size_of::<hgpui::PolychromeSprite>(),
@@ -225,8 +290,8 @@ fn srgb_gradients_interpolate_in_native_srgb_space() {
             },
         ],
         radial_center_y: 0.0,
-        radial_size: 0,
-        conic_center_x: 0.0,
+        radial_size_or_stop_offset: 0,
+        conic_center_x_bits_or_stop_count: 0,
     };
     let bounds = Bounds {
         origin: vec2f(0.0, 0.0),
@@ -246,6 +311,142 @@ fn srgb_gradients_interpolate_in_native_srgb_space() {
     assert!(start.x < 0.02, "first stop should stay black, got {}", start.x);
     let end = paint_color(paint, vec2f(100.0, 50.0), prepared);
     assert!(end.x > 0.98, "last stop should stay white, got {}", end.x);
+}
+
+#[test]
+fn inline_linear_gradient_supports_coincident_stops_without_arena_reads() {
+    use common::*;
+    use wgsl_rs::std::*;
+
+    let dark = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 1.0,
+    };
+    let light = Hsla { l: 1.0, ..dark };
+    let paint = Paint::new(
+        Background {
+            tag: BackgroundTag::LinearGradient,
+            color_space: ColorSpace::Srgb,
+            solid: dark,
+            gradient_angle_or_pattern_height: 90.0,
+            colors: [
+                LinearColorStop {
+                    color: dark,
+                    percentage: 0.5,
+                },
+                LinearColorStop {
+                    color: light,
+                    percentage: 0.5,
+                },
+            ],
+            radial_center_y: 0.0,
+            // This offset would be out of bounds if the inline path read the arena.
+            radial_size_or_stop_offset: u32::MAX,
+            conic_center_x_bits_or_stop_count: 0,
+        },
+        Bounds {
+            origin: vec2f(0.0, 0.0),
+            size: vec2f(100.0, 100.0),
+        },
+    );
+    let prepared = prepare_paint(paint);
+    let sample = |x: f32| paint_color(paint, vec2f(x, 50.0), prepared).x;
+    assert!(sample(49.0) < 0.02);
+    assert!(sample(50.0) > 0.98);
+    assert!(sample(51.0) > 0.98);
+}
+
+#[test]
+fn multi_stop_linear_gradients_interpolate_and_clamp_each_segment() {
+    use common::*;
+    use wgsl_rs::std::*;
+
+    let stop = |percentage, l, a| LinearColorStop {
+        color: Hsla {
+            h: 0.0,
+            s: 0.0,
+            l,
+            a,
+        },
+        percentage,
+    };
+    GRADIENT_STOPS.set(RuntimeArray {
+        data: vec![
+            stop(0.0, 0.9, 0.9), // Before this ramp.
+            stop(0.2, 0.0, 0.25),
+            stop(0.4, 1.0, 0.75),
+            stop(0.4, 0.25, 0.5),
+            stop(0.8, 0.75, 1.0),
+            stop(0.8, 0.5, 0.5),
+            stop(1.0, 0.1, 0.1), // After this ramp.
+        ],
+    });
+    let paint = Paint::new(
+        Background {
+            tag: BackgroundTag::LinearGradient,
+            color_space: ColorSpace::Srgb,
+            solid: stop(0.0, 0.0, 0.0).color,
+            gradient_angle_or_pattern_height: 90.0,
+            colors: [stop(0.0, 0.9, 0.9), stop(1.0, 0.9, 0.9)],
+            radial_center_y: 0.0,
+            radial_size_or_stop_offset: 1,
+            conic_center_x_bits_or_stop_count: 5,
+        },
+        Bounds {
+            origin: vec2f(0.0, 0.0),
+            size: vec2f(100.0, 100.0),
+        },
+    );
+    let sample = |paint, x| {
+        let position = vec2f(x, 50.0);
+        paint_color(paint, position, prepare_paint(paint)) - gradient_dither(position)
+    };
+    for (x, lightness, alpha) in [
+        (10.0, 0.0, 0.25), // Clamp before the first stop.
+        (30.0, 0.5, 0.5),
+        (39.0, 0.95, 0.725), // Approach the first stop at the hard edge.
+        (40.0, 0.25, 0.5),   // At the hard edge, the last coincident stop wins.
+        (60.0, 0.5, 0.75),
+        (79.0, 0.7375, 0.9875),
+        (80.0, 0.5, 0.5),
+        (90.0, 0.5, 0.5), // Clamp after the last stop.
+    ] {
+        let color = sample(paint, x);
+        assert!(
+            (color.x - lightness).abs() < 0.001,
+            "lightness at {x}: {}",
+            color.x
+        );
+        assert!((color.w - alpha).abs() < 0.001, "alpha at {x}: {}", color.w);
+    }
+
+    let oklab = Paint::new(
+        Background {
+            color_space: ColorSpace::Oklab,
+            ..paint.background
+        },
+        paint.bounds,
+    );
+    let middle = sample(oklab, 30.0);
+    let expected = 0.5f32.powf(3.0 / 2.2);
+    assert!(
+        (middle.x - expected).abs() < 0.001,
+        "Oklab midpoint: {}",
+        middle.x
+    );
+    assert!(
+        (middle.w - 0.5).abs() < 0.001,
+        "Oklab midpoint alpha: {}",
+        middle.w
+    );
+    let prepared = prepare_paint(paint);
+    assert_ne!(
+        paint_color(paint, vec2f(10.0, 50.0), prepared).w,
+        paint_color(paint, vec2f(11.0, 50.0), prepared).w,
+        "the clamped end of the ramp must still dither",
+    );
 }
 
 #[test]
@@ -281,8 +482,8 @@ fn conic_gradient_sweeps_clockwise_from_twelve_oclock() {
             },
         ],
         radial_center_y: 0.5,
-        radial_size: 0,
-        conic_center_x: 0.5,
+        radial_size_or_stop_offset: 0,
+        conic_center_x_bits_or_stop_count: 0.5f32.to_bits(),
     };
     let bounds = Bounds {
         origin: vec2f(0.0, 0.0),
@@ -347,8 +548,8 @@ fn linear_gradients_preserve_native_dithering() {
             },
         ],
         radial_center_y: 0.0,
-        radial_size: 0,
-        conic_center_x: 0.0,
+        radial_size_or_stop_offset: 0,
+        conic_center_x_bits_or_stop_count: 0,
     };
     let bounds = Bounds {
         origin: vec2f(0.0, 0.0),

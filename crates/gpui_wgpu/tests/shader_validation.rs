@@ -1,7 +1,8 @@
 //! Validates the WGSL shader modules through the real wgpu device — the same validation path
 //! production uses when it calls `create_shader_module` — and renders one quad through the real
 //! `vs_quad`/`fs_quad` entry points to pin the pixel-level behaviour the Windows HLSL blueprint
-//! defines (fractional-edge AA, mask straight-edge AA, transparent-border `over`).
+//! defines (fractional-edge AA, mask straight-edge AA, transparent-border `over`) and checks
+//! that a scene-packed multistop gradient samples its interior stops from storage.
 //!
 //! The combined dual-source module used to reference `to_device_position_transformed` and
 //! `distance_from_clip_rect_transformed`, neither of which existed anywhere; naga rejected the
@@ -19,9 +20,10 @@ use std::borrow::Cow;
 
 use hgpui::block_on;
 use hgpui::{
-    bounds, point, rgba, size, Background, ContentMask, Corners, Edges, Quad, ScaledPixels,
-    transparent_black,
+    Background, ContentMask, Corners, Edges, GpuBackground, LinearColorStop, Quad, ScaledPixels,
+    Scene, bounds, linear_color_stop, linear_gradient, point, rgba, size, transparent_black,
 };
+use hgpui_render::shaders::interface::GRADIENT_STOPS_BINDING;
 use hgpui_wgpu::wgpu;
 
 const SIZE: u32 = 64;
@@ -57,13 +59,8 @@ fn mask_chain_ref(offset: u32, len: u32) -> u32 {
     (len << 24) | offset
 }
 
-fn mask_bytes(masks: &[ContentMask<ScaledPixels>]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(
-            masks.as_ptr().cast(),
-            std::mem::size_of_val(masks),
-        )
-    }
+fn as_slice_bytes<T>(values: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
 fn validate(device: &wgpu::Device, label: &str, source: &str) {
@@ -141,7 +138,7 @@ fn render_quad(
     readback: &wgpu::Buffer,
     texture: &wgpu::Texture,
     view: &wgpu::TextureView,
-    quad: &Quad,
+    quad: &Quad<GpuBackground>,
     clear: wgpu::Color,
 ) -> Vec<u8> {
     queue.write_buffer(quad_buffer, 0, as_bytes(quad));
@@ -282,6 +279,18 @@ fn wgsl_shader_modules_validate_and_render_quad() {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: GRADIENT_STOPS_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<LinearColorStop>() as u64
+                    ),
+                },
+                count: None,
+            },
         ],
     });
     let quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -292,7 +301,9 @@ fn wgsl_shader_modules_validate_and_render_quad() {
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Quad>() as u64),
+                min_binding_size: wgpu::BufferSize::new(
+                    std::mem::size_of::<Quad<GpuBackground>>() as u64
+                ),
             },
             count: None,
         }],
@@ -366,7 +377,7 @@ fn wgsl_shader_modules_validate_and_render_quad() {
     );
     let quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("quad_test_quads"),
-        size: std::mem::size_of::<Quad>() as u64,
+        size: std::mem::size_of::<Quad<GpuBackground>>() as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -395,25 +406,37 @@ fn wgsl_shader_modules_validate_and_render_quad() {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&mask_buffer, 0, mask_bytes(&mask_arena));
-    let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("quad_test_globals_group"),
-        layout: &globals_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: gamma_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: mask_buffer.as_entire_binding(),
-            },
-        ],
-    });
+    queue.write_buffer(&mask_buffer, 0, as_slice_bytes(&mask_arena));
+    let create_globals_group = |gradient_stops: wgpu::BindingResource<'_>| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quad_test_globals_group"),
+            layout: &globals_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gamma_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: mask_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: GRADIENT_STOPS_BINDING,
+                    resource: gradient_stops,
+                },
+            ],
+        })
+    };
+    // Inline paints don't read gradient storage, so reuse the mask buffer as in production.
+    let globals_group = create_globals_group(wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer: &mask_buffer,
+        offset: 0,
+        size: wgpu::BufferSize::new(std::mem::size_of::<LinearColorStop>() as u64),
+    }));
     let quad_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("quad_test_quad_group"),
         layout: &quad_layout,
@@ -460,7 +483,7 @@ fn wgsl_shader_modules_validate_and_render_quad() {
             corner_radii: Corners::default(),
             fade_out: Default::default(),
         },
-        background: Background::from(rgba(0xff0000ff)),
+        background: Background::from(rgba(0xff0000ff)).gpu_inline(),
         mask_chain: mask_chain_ref(0, 1),
         ..Default::default()
     };
@@ -503,7 +526,7 @@ fn wgsl_shader_modules_validate_and_render_quad() {
             corner_radii: Corners::default(),
                     fade_out: Default::default(),
         },
-        background: Background::from(rgba(0xff0000ff)),
+        background: Background::from(rgba(0xff0000ff)).gpu_inline(),
         mask_chain: mask_chain_ref(1, 1),
         ..Default::default()
     };
@@ -532,8 +555,8 @@ fn wgsl_shader_modules_validate_and_render_quad() {
             size(ScaledPixels(32.0), ScaledPixels(32.0)),
         ),
         content_mask: viewport_mask(),
-        background: Background::from(transparent_black()),
-        border_color: transparent_black().into(),
+        background: Background::from(transparent_black()).gpu_inline(),
+        border_color: Background::from(transparent_black()).gpu_inline(),
         border_widths: Edges {
             top: ScaledPixels(4.0),
             right: ScaledPixels(4.0),
@@ -565,6 +588,67 @@ fn wgsl_shader_modules_validate_and_render_quad() {
             pixel(&data, x, y),
             [0, 0, 255, 255],
             "transparent border must leave the blue clear colour at ({x}, {y})"
+        );
+    }
+
+    // Case 4: densely packed stops must honor the scene arena's nonzero offset and draw a
+    // green plateau between the red and blue endpoints, not just interpolate the endpoints.
+    let mut scene = Scene::default();
+    scene.pack_background(&linear_gradient(
+        90.0,
+        [0.0, 0.5, 1.0].map(|at| linear_color_stop(rgba(0xffffffff), at)),
+    ));
+    let gradient = linear_gradient(
+        90.0,
+        [
+            linear_color_stop(rgba(0xff0000ff), 0.1),
+            linear_color_stop(rgba(0x00ff00ff), 0.4),
+            linear_color_stop(rgba(0x00ff00ff), 0.6),
+            linear_color_stop(rgba(0x0000ffff), 0.9),
+        ],
+    );
+    let gradient_quad = Quad {
+        bounds: viewport_mask().bounds,
+        content_mask: viewport_mask(),
+        background: scene.pack_background(&gradient),
+        ..Default::default()
+    };
+    let gradient_data = as_slice_bytes(&scene.gradient_stops);
+    let gradient_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("quad_test_gradient_stops"),
+        size: gradient_data.len() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&gradient_buffer, 0, gradient_data);
+    let gradient_globals_group = create_globals_group(gradient_buffer.as_entire_binding());
+    let data = render_quad(
+        &device,
+        &queue,
+        &pipeline,
+        &gradient_globals_group,
+        &quad_group,
+        &quad_buffer,
+        &readback,
+        &texture,
+        &view,
+        &gradient_quad,
+        wgpu::Color::BLACK,
+    );
+    for (x, expected) in [
+        (3, [255, 0, 0, 255]),
+        (28, [0, 255, 0, 255]),
+        (35, [0, 255, 0, 255]),
+        (60, [0, 0, 255, 255]),
+    ] {
+        let actual = pixel(&data, x, 32);
+        // Dithering can reduce both color and alpha before blending over black.
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 6),
+            "multistop gradient at x={x}: expected ~{expected:?}, got {actual:?} (RGBA)"
         );
     }
 }

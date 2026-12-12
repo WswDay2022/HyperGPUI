@@ -266,6 +266,10 @@ mod source {
         pub color: Hsla,
         pub percentage: f32,
     }
+    // Frame-wide arena of sorted linear ramps with three or more stops. Two-stop ramps
+    // remain inline in `Background.colors` and never read this buffer.
+    storage!(group(0), binding(3), GRADIENT_STOPS: RuntimeArray<LinearColorStop>);
+
     #[derive(Clone, Copy, Wgsl)]
     pub struct Background {
         pub tag: BackgroundTag,
@@ -275,10 +279,10 @@ mod source {
         pub colors: [LinearColorStop; 2],
         /// Local radial/conic-gradient center Y, packed into the old `pad` slot.
         pub radial_center_y: f32,
-        /// Local radial-gradient size keyword (0 = farthest-corner, 1 = closest-side, ...).
-        pub radial_size: u32,
-        /// Local conic-gradient center X; zero for every other background kind.
-        pub conic_center_x: f32,
+        /// Radial size keyword, or a zero-based offset into `GRADIENT_STOPS` for linear ramps.
+        pub radial_size_or_stop_offset: u32,
+        /// Conic center X as float bits, or the linear stop count (0 means inline).
+        pub conic_center_x_bits_or_stop_count: u32,
     }
     #[derive(Clone, Copy, Wgsl)]
     pub struct AtlasTextureId {
@@ -683,30 +687,43 @@ mod source {
         }
     }
 
+    pub fn gradient_stop_color(color: Hsla, color_space: ColorSpace) -> Vec4f {
+        let rgba = hsla_to_rgba(color);
+        // Interpolate sRGB stops in their native (non-linear) space.
+        if color_space == ColorSpace::Oklab {
+            return linear_srgb_to_oklab(rgba);
+        }
+        rgba
+    }
+
     pub fn prepare_paint(paint: Paint) -> PreparedPaint {
+        let background = paint.background;
         let mut prepared = PreparedPaint::new(transparent(), transparent(), transparent());
 
-        if paint.background.tag == BackgroundTag::LinearGradient
-            || paint.background.tag == BackgroundTag::RadialGradient
-            || paint.background.tag == BackgroundTag::RadialGradientCircle
-            || paint.background.tag == BackgroundTag::ConicGradient
+        if background.tag == BackgroundTag::LinearGradient
+            || background.tag == BackgroundTag::RadialGradient
+            || background.tag == BackgroundTag::RadialGradientCircle
+            || background.tag == BackgroundTag::ConicGradient
         {
-            prepared.color0 = hsla_to_rgba(paint.background.colors[0usize].color);
-            prepared.color1 = hsla_to_rgba(paint.background.colors[1usize].color);
-            // Upstream gpui interpolates sRGB stops in their native (non-linear) space.
-            // Only the Oklab color space needs the stop colors converted up front.
-            if paint.background.color_space == ColorSpace::Oklab {
-                prepared.color0 = linear_srgb_to_oklab(prepared.color0);
-                prepared.color1 = linear_srgb_to_oklab(prepared.color1);
+            // Arena ramps convert only the fragment's two neighbouring colors. There is
+            // no arena access (or inline color conversion) in vertex preparation.
+            if background.tag == BackgroundTag::LinearGradient
+                && background.conic_center_x_bits_or_stop_count >= 3u32
+            {
+                return prepared;
             }
+            prepared.color0 =
+                gradient_stop_color(background.colors[0usize].color, background.color_space);
+            prepared.color1 =
+                gradient_stop_color(background.colors[1usize].color, background.color_space);
         } else {
-            prepared.solid = hsla_to_rgba(paint.background.solid);
+            prepared.solid = hsla_to_rgba(background.solid);
         }
 
         prepared
     }
 
-    pub fn linear_gradient_ratio(paint: Paint, position: Vec2f) -> f32 {
+    pub fn linear_gradient_position(paint: Paint, position: Vec2f) -> f32 {
         let radians = (paint.background.gradient_angle_or_pattern_height % FULL_TURN_DEGREES
             - CSS_GRADIENT_OFFSET_DEGREES)
             * PI
@@ -726,9 +743,7 @@ mod source {
             ratio = (ratio + half_size.y) / paint.bounds.size.y;
         }
 
-        let first_stop = paint.background.colors[0usize].percentage;
-        let last_stop = paint.background.colors[1usize].percentage;
-        saturate((ratio - first_stop) / (last_stop - first_stop))
+        ratio
     }
 
     pub fn gradient_dither(position: Vec2f) -> Vec4f {
@@ -744,15 +759,53 @@ mod source {
         )
     }
 
-    pub fn linear_gradient_color(paint: Paint, position: Vec2f, prepared: PreparedPaint) -> Vec4f {
-        let ratio = linear_gradient_ratio(paint, position);
-        let ratio4 = vec4f(ratio, ratio, ratio, ratio);
-        let interpolated = mix(prepared.color0, prepared.color1, ratio4);
-        let mut color = interpolated;
-        if paint.background.color_space == ColorSpace::Oklab {
-            color = oklab_to_linear_srgb(interpolated);
+    pub fn multi_stop_gradient_color(background: Background, t: f32) -> Vec4f {
+        let offset = background.radial_size_or_stop_offset;
+        let count = background.conic_center_x_bits_or_stop_count;
+        // Upper bound: first stop strictly after the sample. At a run of duplicate
+        // positions the last duplicate wins, while the preceding segment ends at the first.
+        let mut low = 0u32;
+        let mut high = count;
+        while low < high {
+            let middle = low + (high - low) / 2u32;
+            if get!(GRADIENT_STOPS)[(offset + middle) as usize].percentage > t {
+                high = middle;
+            } else {
+                low = middle + 1u32;
+            }
         }
-        color + gradient_dither(position)
+        if low == 0u32 {
+            return hsla_to_rgba(get!(GRADIENT_STOPS)[offset as usize].color);
+        }
+        let left = get!(GRADIENT_STOPS)[(offset + low - 1u32) as usize];
+        if low == count || t == left.percentage {
+            return hsla_to_rgba(left.color);
+        }
+        let right = get!(GRADIENT_STOPS)[(offset + low) as usize];
+        return mix_gradient_colors(
+            background.color_space,
+            gradient_stop_color(left.color, background.color_space),
+            gradient_stop_color(right.color, background.color_space),
+            (t - left.percentage) / (right.percentage - left.percentage),
+        );
+    }
+
+    pub fn linear_gradient_color(paint: Paint, position: Vec2f, prepared: PreparedPaint) -> Vec4f {
+        let t = linear_gradient_position(paint, position);
+        let background = paint.background;
+        if background.conic_center_x_bits_or_stop_count >= 3u32 {
+            return multi_stop_gradient_color(background, t) + gradient_dither(position);
+        }
+        // Equal-position inline stops form a hard edge too (avoid dividing by zero).
+        let first = background.colors[0usize];
+        let last = background.colors[1usize];
+        if first.percentage == last.percentage {
+            if t < first.percentage {
+                return hsla_to_rgba(first.color) + gradient_dither(position);
+            }
+            return hsla_to_rgba(last.color) + gradient_dither(position);
+        }
+        gradient_ramp_color(paint, t, position, prepared)
     }
 
     pub fn slash_pattern_color(paint: Paint, position: Vec2f, solid: Vec4f) -> Vec4f {
@@ -810,6 +863,14 @@ mod source {
         }
         color
     }
+    pub fn mix_gradient_colors(color_space: ColorSpace, first: Vec4f, last: Vec4f, t: f32) -> Vec4f {
+        let interpolated = mix(first, last, vec4f(t, t, t, t));
+        if color_space == ColorSpace::Oklab {
+            return oklab_to_linear_srgb(interpolated);
+        }
+        interpolated
+    }
+
     pub fn gradient_ramp_color(
         paint: Paint,
         t: f32,
@@ -823,13 +884,12 @@ mod source {
             0.0,
             1.0,
         );
-        let ratio = vec4f(stop_t, stop_t, stop_t, stop_t);
-        let interpolated = mix(prepared.color0, prepared.color1, ratio);
-        let mut color = interpolated;
-        if paint.background.color_space == ColorSpace::Oklab {
-            color = oklab_to_linear_srgb(interpolated);
-        }
-        color + gradient_dither(position)
+        mix_gradient_colors(
+            paint.background.color_space,
+            prepared.color0,
+            prepared.color1,
+            stop_t,
+        ) + gradient_dither(position)
     }
 
     /// Local radial-gradient extension. Kept outside upstream's four paint tags so
@@ -843,8 +903,9 @@ mod source {
                 background.radial_center_y,
             ) * bounds.size;
         let offset = position - center;
-        let is_closest = background.radial_size == 1u32 || background.radial_size == 3u32;
-        let is_corner = background.radial_size == 0u32 || background.radial_size == 3u32;
+        let radial_size = background.radial_size_or_stop_offset;
+        let is_closest = radial_size == 1u32 || radial_size == 3u32;
+        let is_corner = radial_size == 0u32 || radial_size == 3u32;
         let center_from_origin = abs(center - bounds.origin);
         let origin_from_center = abs(bounds.origin + bounds.size - center);
         let closest_side = min(center_from_origin, origin_from_center);
@@ -870,8 +931,9 @@ mod source {
     /// wrapping into `0..1`.
     pub fn conic_gradient_color(paint: Paint, position: Vec2f, prepared: PreparedPaint) -> Vec4f {
         let background = paint.background;
-        let center = paint.bounds.origin
-            + vec2f(background.conic_center_x, background.radial_center_y) * paint.bounds.size;
+        let center_x = bitcast_f32(background.conic_center_x_bits_or_stop_count);
+        let center =
+            paint.bounds.origin + vec2f(center_x, background.radial_center_y) * paint.bounds.size;
         let offset = position - center;
         let theta = atan2(offset.x, -offset.y);
         let start_angle =

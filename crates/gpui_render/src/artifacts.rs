@@ -126,6 +126,52 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn gradient_stop_arena_has_a_dedicated_native_binding() {
+        let hlsl_slot = interface::GRADIENT_STOPS_TEXTURE_REGISTER;
+        let hlsl_binding = format!("GRADIENT_STOPS : register(t{hlsl_slot})");
+        let msl_slot = format!("[[buffer({})]]", interface::GRADIENT_STOPS_MSL_BUFFER);
+        let msl_binding = format!("GRADIENT_STOPS {msl_slot}");
+        for shader in NATIVE_SHADERS {
+            // Legacy Naga emits globals even if an entry point does not use them.
+            let hlsl_bindings = shader.hlsl.matches(&hlsl_binding).count();
+            assert_eq!(
+                hlsl_bindings,
+                1,
+                "{} has the wrong HLSL gradient stop declaration",
+                shader.label,
+            );
+            let texture_registers = registers(shader.hlsl, 't');
+            assert_eq!(
+                hlsl_bindings,
+                texture_registers
+                    .iter()
+                    .filter(|&&slot| slot == hlsl_slot)
+                    .count(),
+                "{} has a t{hlsl_slot} collision: {texture_registers:?}",
+                shader.label,
+            );
+
+            // MSL publishes a binding only for entry points that read the arena.
+            let msl_bindings = shader.msl.matches(&msl_binding).count();
+            assert_eq!(
+                msl_bindings > 0,
+                matches!(
+                    shader.label,
+                    "quad" | "smoothed_quad" | "shadow" | "smoothed_shadow" | "path_rasterization"
+                ),
+                "{} has unexpected MSL gradient stop bindings",
+                shader.label,
+            );
+            assert_eq!(
+                msl_bindings,
+                shader.msl.matches(&msl_slot).count(),
+                "{} has an MSL gradient stop slot collision",
+                shader.label,
+            );
+        }
+    }
+
     /// The frame-wide content-mask arena must use one dedicated register/slot in every native
     /// dialect. A collision here is a runtime binding bug that FXC/WGSL validation alone does not
     /// catch (two resources would silently share a register).

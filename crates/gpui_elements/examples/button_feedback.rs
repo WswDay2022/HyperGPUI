@@ -107,8 +107,10 @@ impl Render for ButtonFeedback {
             .cursor(CursorStyle::PointingHand)
             .background(linear_gradient(
                 180.0,
-                linear_color_stop(color, 0.0),
-                linear_color_stop(color_dark, 1.0),
+                [
+                    linear_color_stop(color, 0.0),
+                    linear_color_stop(color_dark, 1.0),
+                ],
             ))
             // Event stream logs (timestamped).
             .on_mouse_down(MouseButton::Left, |_event, _window, _cx| {

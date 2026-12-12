@@ -1,7 +1,10 @@
 use palette::{IntoColor, OklabHue, Oklcha, RgbHue, Mix};
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Serialize};
-use std::fmt::{self, Display, Formatter};
+use std::{
+    fmt::{self, Display, Formatter},
+    sync::Arc,
+};
 
 // Re-exported for api maintenance
 pub use palette::{Hsla, rgb::Rgba};
@@ -741,9 +744,8 @@ pub enum RadialSize {
     ClosestCorner = 3,
 }
 
-/// A background color, which can be either a solid color or a linear gradient.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[repr(C)]
+/// A solid color, gradient, or procedural pattern.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Background {
     pub(crate) tag: BackgroundTag,
     pub(crate) color_space: ColorSpace,
@@ -761,14 +763,41 @@ pub struct Background {
     /// The ending-shape size keyword of a radial gradient, unused by other backgrounds.
     #[serde(default)]
     pub(crate) radial_size: RadialSize,
-    /// The horizontal fraction of the element's size for a conic gradient's center. Also keeps
-    /// `Background` a multiple of 8 bytes: WGSL aligns the `mat2x2` in the `Quad` struct's
-    /// `transformation` to 8 while Rust's `repr(C)` layout (and FXC's structured buffer packing)
-    /// align it to 4, so the matrix must not land on a 4-byte-aligned offset. Zero for every
-    /// other background kind.
+    /// The horizontal fraction of the element's size for a conic gradient's center.
     #[serde(default)]
     pub(crate) conic_center_x: f32,
+    /// A complete linear ramp with more than two stops; pairs stay inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extended_colors: Option<Arc<[LinearColorStop]>>,
 }
+
+/// Packed paint data shared by all renderer backends. Not a user-facing background type.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct GpuBackground {
+    tag: BackgroundTag,
+    color_space: ColorSpace,
+    pub(crate) solid: crate::SceneHsla,
+    gradient_angle_or_pattern_height: f32,
+    colors: [LinearColorStop; 2],
+    radial_center_y: f32,
+    radial_size_or_stop_offset: u32,
+    conic_center_x_bits_or_stop_count: u32,
+}
+
+impl Default for GpuBackground {
+    fn default() -> Self {
+        Background::default().gpu_inline()
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<GpuBackground>() == 80);
+    assert!(std::mem::offset_of!(GpuBackground, radial_size_or_stop_offset) == 72);
+    assert!(std::mem::offset_of!(GpuBackground, conic_center_x_bits_or_stop_count) == 76);
+    assert!(std::mem::size_of::<LinearColorStop>() == 20);
+};
 
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -776,8 +805,8 @@ impl std::fmt::Debug for Background {
             BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid),
             BackgroundTag::LinearGradient => write!(
                 f,
-                "LinearGradient({}, {:?}, {:?})",
-                self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1]
+                "LinearGradient({}, {:?})",
+                self.gradient_angle_or_pattern_height, self.stops()
             ),
             BackgroundTag::PatternSlash => write!(
                 f,
@@ -822,6 +851,7 @@ impl Default for Background {
             radial_center_y: 0.0,
             radial_size: RadialSize::default(),
             conic_center_x: 0.0,
+            extended_colors: None,
         }
     }
 }
@@ -864,16 +894,40 @@ pub fn solid_background(color: impl IntoColor<Hsla>) -> Background {
 ///
 /// The `angle` is in degrees value in the range 0.0 to 360.0.
 ///
+/// Stops are sorted by position, preserving input order at equal positions for hard edges.
+/// An empty iterator yields a transparent background; a single stop yields its solid color.
+///
+/// # Panics
+///
+/// Panics if a stop's position is not finite.
+///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient>
-pub fn linear_gradient(
-    angle: f32,
-    from: impl Into<LinearColorStop>,
-    to: impl Into<LinearColorStop>,
-) -> Background {
+pub fn linear_gradient(angle: f32, stops: impl IntoIterator<Item = LinearColorStop>) -> Background {
+    let mut stops = stops.into_iter().map(|stop| {
+        assert!(stop.percentage.is_finite(), "linear gradient stop position must be finite");
+        stop
+    });
+    let Some(first) = stops.next() else {
+        return solid_background(transparent_black());
+    };
+    let Some(second) = stops.next() else {
+        let color: Hsla = first.color.into();
+        return solid_background(color);
+    };
+    let (colors, extended_colors) = if let Some(third) = stops.next() {
+        let mut all: Vec<_> = [first, second, third].into_iter().chain(stops).collect();
+        all.sort_by(|a, b| a.percentage.partial_cmp(&b.percentage).unwrap());
+        ([all[0], all[all.len() - 1]], Some(Arc::from(all)))
+    } else if first.percentage <= second.percentage {
+        ([first, second], None)
+    } else {
+        ([second, first], None)
+    };
     Background {
         tag: BackgroundTag::LinearGradient,
         gradient_angle_or_pattern_height: angle,
-        colors: [from.into(), to.into()],
+        colors,
+        extended_colors,
         color_space: ColorSpace::Oklab,
         ..Default::default()
     }
@@ -966,15 +1020,15 @@ impl LinearColorStop {
 
 /// What a [`Background`] paints, decoded from its packed representation.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BackgroundKind {
+pub enum BackgroundKind<'a> {
     /// A flat color.
     Solid(Hsla),
-    /// A linear gradient between two color stops.
+    /// A linear gradient between two or more color stops.
     LinearGradient {
         /// The gradient line's angle in degrees, `0.0` pointing up, increasing clockwise.
         angle: f32,
-        /// The two ends of the gradient.
-        stops: [LinearColorStop; 2],
+        /// All stops, in ascending position order.
+        stops: &'a [LinearColorStop],
     },
     /// A radial gradient spreading from a point out to its ending shape.
     RadialGradient {
@@ -1024,13 +1078,44 @@ impl Background {
         }
     }
 
+    pub(crate) fn stops(&self) -> &[LinearColorStop] {
+        self.extended_colors.as_deref().unwrap_or(&self.colors)
+    }
+
+    /// Packs a background that needs no frame-local stop storage.
+    #[doc(hidden)]
+    pub fn gpu_inline(&self) -> GpuBackground {
+        assert!(self.extended_colors.is_none(), "multi-stop gradients require a scene");
+        self.gpu_packed(None)
+    }
+
+    pub(crate) fn gpu_packed(&self, span: Option<(u32, u32)>) -> GpuBackground {
+        let (offset, count) = span.unwrap_or_else(|| {
+            if self.tag == BackgroundTag::LinearGradient {
+                (0, 0)
+            } else {
+                (self.radial_size as u32, self.conic_center_x.to_bits())
+            }
+        });
+        GpuBackground {
+            tag: self.tag,
+            color_space: self.color_space,
+            solid: self.solid,
+            gradient_angle_or_pattern_height: self.gradient_angle_or_pattern_height,
+            colors: self.colors,
+            radial_center_y: self.radial_center_y,
+            radial_size_or_stop_offset: offset,
+            conic_center_x_bits_or_stop_count: count,
+        }
+    }
+
     /// Returns the decoded form of this background.
-    pub fn kind(&self) -> BackgroundKind {
+    pub fn kind(&self) -> BackgroundKind<'_> {
         match self.tag {
             BackgroundTag::Solid => BackgroundKind::Solid(self.solid.into()),
             BackgroundTag::LinearGradient => BackgroundKind::LinearGradient {
                 angle: self.gradient_angle_or_pattern_height,
-                stops: self.colors,
+                stops: self.stops(),
             },
             BackgroundTag::RadialGradient | BackgroundTag::RadialGradientCircle => {
                 BackgroundKind::RadialGradient {
@@ -1128,13 +1213,15 @@ impl Background {
 
     /// Returns a new background color with the same hue, saturation, and lightness, but with a modified alpha value.
     pub fn opacity(&self, factor: f32) -> Self {
-        let mut background = *self;
+        let mut background = self.clone();
         let solid: Hsla = background.solid.into();
         background.solid = solid.opacity(factor).into();
-        background.colors = [
-            self.colors[0].opacity(factor),
-            self.colors[1].opacity(factor),
-        ];
+        if factor != 1.0 {
+            background.colors = self.colors.map(|stop| stop.opacity(factor));
+            if let Some(stops) = &self.extended_colors {
+                background.extended_colors = Some(stops.iter().map(|stop| stop.opacity(factor)).collect());
+            }
+        }
         background
     }
 
@@ -1145,7 +1232,7 @@ impl Background {
             BackgroundTag::LinearGradient
             | BackgroundTag::RadialGradient
             | BackgroundTag::RadialGradientCircle
-            | BackgroundTag::ConicGradient => self.colors.iter().all(|c| c.color.a == 0.),
+            | BackgroundTag::ConicGradient => self.stops().iter().all(|c| c.color.a == 0.),
             BackgroundTag::PatternSlash => self.solid.a == 0.,
             BackgroundTag::Checkerboard => self.solid.a == 0.,
         }
@@ -1183,7 +1270,7 @@ mod tests {
     fn test_background_linear_gradient() {
         let from = linear_color_stop(rgba(0xff0099ff), 0.0);
         let to = linear_color_stop(rgba(0x00ff99ff), 1.0);
-        let background = linear_gradient(90.0, from, to);
+        let background = linear_gradient(90.0, [from, to]);
         assert_eq!(background.tag, BackgroundTag::LinearGradient);
         assert_eq!(background.colors[0], from);
         assert_eq!(background.colors[1], to);
@@ -1192,6 +1279,52 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn linear_gradient_keeps_all_iterator_stops_in_stable_order() {
+        let first = linear_color_stop(rgba(0xff000000), 0.0);
+        let before = linear_color_stop(rgba(0x00ff00ff), 0.5);
+        let after = linear_color_stop(rgba(0x0000ffff), 0.5);
+        let last = linear_color_stop(rgba(0xffffff00), 1.0);
+        let input = vec![last, before, after, first];
+        let gradient = linear_gradient(90.0, input.into_iter());
+        assert_eq!(gradient.kind(), BackgroundKind::LinearGradient {
+            angle: 90.0,
+            stops: &[first, before, after, last],
+        });
+        assert!(!gradient.is_transparent(), "middle stops are opaque");
+        let half = gradient.opacity(0.5);
+        assert_eq!(half.stops()[1], before.opacity(0.5));
+        assert_eq!(half.stops()[2], after.opacity(0.5));
+        assert!(gradient.opacity(0.0).is_transparent());
+        assert!(linear_gradient(0.0, []).is_transparent());
+        assert_eq!(linear_gradient(0.0, [before]).as_solid(), Some(before.color.into()));
+
+        let many = linear_gradient(90.0, (0..=256).map(|i| linear_color_stop(rgb(0), i as f32 / 256.0)));
+        assert_eq!(many.stops().len(), 257);
+        assert_eq!(many.stops()[256].percentage, 1.0);
+    }
+
+    #[test]
+    fn linear_gradient_roundtrips_and_interpolates_all_stops() {
+        use crate::Lerp;
+        let a = linear_gradient(0.0, [0.1, 0.25, 0.9].map(|at| linear_color_stop(rgb(0), at)));
+        let b = linear_gradient(90.0, [0.2, 0.75, 1.0].map(|at| linear_color_stop(rgb(0xffffff), at)));
+        let mid = a.lerp(&b, 0.5);
+        assert_eq!(mid.stops().len(), 3);
+        assert_eq!(mid.stops()[1].percentage, 0.5);
+        let color: Hsla = mid.stops()[1].color.into();
+        assert!((color.lightness - 0.5).abs() < 0.02);
+        let serialized = serde_json::to_string(&mid).unwrap();
+        assert_eq!(serde_json::from_str::<Background>(&serialized).unwrap(), mid);
+
+        let pair = linear_gradient(90.0, [b.stops()[0], b.stops()[2]]);
+        let old_shape = serde_json::to_string(&pair).unwrap();
+        assert!(!old_shape.contains("extended_colors"));
+        assert_eq!(serde_json::from_str::<Background>(&old_shape).unwrap(), pair);
+        assert_eq!(a.lerp(&pair, 0.5), a);
+        assert_eq!(a.lerp(&pair, 1.0), pair);
     }
 
     #[test]
@@ -1229,13 +1362,17 @@ mod tests {
         let white: Hsla = rgb(0xFFFFFF).into_color();
         let from = linear_gradient(
             0.0,
-            linear_color_stop(black, 0.0),
-            linear_color_stop(white, 1.0),
+            [
+                linear_color_stop(black, 0.0),
+                linear_color_stop(white, 1.0),
+            ],
         );
         let to = linear_gradient(
             180.0,
-            linear_color_stop(white, 0.0),
-            linear_color_stop(black, 1.0),
+            [
+                linear_color_stop(white, 0.0),
+                linear_color_stop(black, 1.0),
+            ],
         );
 
         let mid = from.lerp(&to, 0.5);
@@ -1292,6 +1429,7 @@ mod tests {
         // ending shape.
         assert_eq!(
             background
+                .clone()
                 .radial_size(RadialSize::ClosestSide)
                 .radial_shape(RadialShape::Circle)
                 .kind(),
@@ -1304,7 +1442,7 @@ mod tests {
         );
 
         // The shape builder switches the tag, and leaves other backgrounds alone.
-        let circle = background.radial_shape(RadialShape::Circle);
+        let circle = background.clone().radial_shape(RadialShape::Circle);
         assert_eq!(circle.tag, BackgroundTag::RadialGradientCircle);
         assert_eq!(circle.radial_shape_from_tag(), RadialShape::Circle);
         assert_eq!(circle.radial_center(), crate::point(0.25, 0.75));
@@ -1326,10 +1464,10 @@ mod tests {
         let from = linear_color_stop(rgba(0xff0099ff), 0.0);
         let to = linear_color_stop(rgba(0x00ff99ff), 1.0);
         assert_eq!(
-            linear_gradient(90.0, from, to).kind(),
+            linear_gradient(90.0, [from, to]).kind(),
             BackgroundKind::LinearGradient {
                 angle: 90.0,
-                stops: [from, to],
+                stops: &[from, to],
             }
         );
 

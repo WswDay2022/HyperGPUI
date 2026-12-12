@@ -167,10 +167,10 @@ impl Lerp for Hsla {
 
 impl Lerp for RingColor {
     fn lerp(&self, to: &Self, delta: f32) -> Self {
-        match (*self, *to) {
-            (Self::Color(from), Self::Color(to)) => Self::Color(from.lerp(&to, delta)),
-            (_, to) if delta >= 1.0 => to,
-            (from, _) => from,
+        match (self, to) {
+            (Self::Color(from), Self::Color(to)) => Self::Color(from.lerp(to, delta)),
+            (_, to) if delta >= 1.0 => to.clone(),
+            (from, _) => from.clone(),
         }
     }
 }
@@ -222,10 +222,10 @@ impl Lerp for Length {
 impl Lerp for Background {
     fn lerp(&self, to: &Self, delta: f32) -> Self {
         if delta <= 0.0 {
-            return *self;
+            return self.clone();
         }
         if delta >= 1.0 {
-            return *to;
+            return to.clone();
         }
 
         match (self.as_solid(), to.as_solid()) {
@@ -236,8 +236,8 @@ impl Lerp for Background {
             _ => {}
         }
 
-        if self.tag != to.tag {
-            return *self;
+        if self.tag != to.tag || self.stops().len() != to.stops().len() {
+            return self.clone();
         }
         match self.tag {
             BackgroundTag::LinearGradient
@@ -245,7 +245,7 @@ impl Lerp for Background {
             | BackgroundTag::RadialGradientCircle
             | BackgroundTag::ConicGradient => {
                 let mix = |from: f32, to: f32| from + (to - from) * delta;
-                let mut result = *self;
+                let mut result = self.clone();
                 result.gradient_angle_or_pattern_height =
                     mix(self.gradient_angle_or_pattern_height, to.gradient_angle_or_pattern_height);
                 result.conic_center_x = mix(self.conic_center_x, to.conic_center_x);
@@ -259,19 +259,32 @@ impl Lerp for Background {
                     result.radial_size = self.radial_size;
                     result.color_space = self.color_space;
                 }
-                for i in 0..2 {
-                    let from = self.colors[i];
-                    let to = to.colors[i];
+                let mix_stop = |from: LinearColorStop, to: LinearColorStop| {
                     let from_color: Hsla = from.color.into();
                     let to_color: Hsla = to.color.into();
-                    result.colors[i] = LinearColorStop {
+                    LinearColorStop {
                         color: from_color.lerp(&to_color, delta).into(),
                         percentage: mix(from.percentage, to.percentage),
-                    };
+                    }
+                };
+                if self.extended_colors.is_some() {
+                    let stops: std::sync::Arc<[LinearColorStop]> = self
+                        .stops()
+                        .iter()
+                        .zip(to.stops())
+                        .map(|(&from, &to)| mix_stop(from, to))
+                        .collect();
+                    result.colors = [stops[0], stops[stops.len() - 1]];
+                    result.extended_colors = Some(stops);
+                } else {
+                    result.colors = [
+                        mix_stop(self.colors[0], to.colors[0]),
+                        mix_stop(self.colors[1], to.colors[1]),
+                    ];
                 }
                 result
             }
-            _ => *self,
+            _ => self.clone(),
         }
     }
 }

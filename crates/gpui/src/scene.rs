@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Pixels, Point,
-    Radians, ScaledFilter, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    GpuBackground, LinearColorStop, Radians, ScaledFilter, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
 use smallvec::SmallVec;
 use std::{
@@ -15,6 +15,7 @@ use std::{
     iter::Peekable,
     ops::{Add, Range, Sub},
     slice,
+    sync::Arc,
 };
 
 #[allow(non_camel_case_types, unused)]
@@ -58,9 +59,12 @@ pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<PaintLayer>,
-    pub shadows: Vec<Shadow>,
-    pub quads: Vec<Quad>,
-    pub paths: Vec<Path<ScaledPixels>>,
+    pub shadows: Vec<Shadow<GpuBackground>>,
+    pub quads: Vec<Quad<GpuBackground>>,
+    pub paths: Vec<Path<ScaledPixels, GpuBackground>>,
+    #[doc(hidden)]
+    pub gradient_stops: Vec<LinearColorStop>,
+    gradient_spans: FxHashMap<usize, (Arc<[LinearColorStop]>, u32)>,
     pub underlines: Vec<Underline>,
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
@@ -103,6 +107,8 @@ impl Scene {
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
+        self.gradient_stops.clear();
+        self.gradient_spans.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
@@ -219,6 +225,28 @@ impl Scene {
         self.primitive_bounds.set_order_floor(floor);
     }
 
+    /// Converts authoring paint into its scene-local GPU representation. A shared ramp
+    /// is copied once per frame; cached primitives retain the authoring paint for replay.
+    #[doc(hidden)]
+    pub fn pack_background(&mut self, background: &Background) -> GpuBackground {
+        let Some(stops) = background.extended_colors.as_ref().filter(|stops| stops.len() > 2) else {
+            return background.gpu_packed(None);
+        };
+        let key = stops.as_ptr() as usize;
+        let offset = match self.gradient_spans.get(&key) {
+            Some((_, offset)) => *offset,
+            None => {
+                let offset = self.gradient_stops.len();
+                assert!(stops.len() <= u32::MAX as usize - offset, "gradient stop arena overflow");
+                self.gradient_stops.extend_from_slice(stops);
+                // Keep the allocation alive so its address cannot be reused during this frame.
+                self.gradient_spans.insert(key, (stops.clone(), offset as u32));
+                offset as u32
+            }
+        };
+        background.gpu_packed(Some((offset, stops.len() as u32)))
+    }
+
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
         let clipped_bounds = primitive
@@ -257,16 +285,20 @@ impl Scene {
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
-                self.shadows.push(*shadow);
+                let color = self.pack_background(&shadow.color);
+                self.shadows.push(shadow.with_color(color));
             }
             Primitive::Quad(quad) => {
                 quad.order = order;
-                self.quads.push(*quad);
+                let background = self.pack_background(&quad.background);
+                let border_color = self.pack_background(&quad.border_color);
+                self.quads.push(quad.with_colors(background, border_color));
             }
             Primitive::Path(path) => {
                 path.order = order;
                 path.id = PathId(self.paths.len());
-                self.paths.push(path.clone());
+                let color = self.pack_background(&path.color);
+                self.paths.push(path.clone().into_gpu(color));
             }
             Primitive::Underline(underline) => {
                 underline.order = order;
@@ -555,11 +587,11 @@ impl Primitive {
 )]
 struct BatchIterator<'a> {
     shadows_start: usize,
-    shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
+    shadows_iter: Peekable<slice::Iter<'a, Shadow<GpuBackground>>>,
     quads_start: usize,
-    quads_iter: Peekable<slice::Iter<'a, Quad>>,
+    quads_iter: Peekable<slice::Iter<'a, Quad<GpuBackground>>>,
     paths_start: usize,
-    paths_iter: Peekable<slice::Iter<'a, Path<ScaledPixels>>>,
+    paths_iter: Peekable<slice::Iter<'a, Path<ScaledPixels, GpuBackground>>>,
     underlines_start: usize,
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
     monochrome_sprites_start: usize,
@@ -903,15 +935,15 @@ impl PrimitiveBatch {
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
-pub struct Quad {
+pub struct Quad<B = Background> {
     pub order: DrawOrder,
     pub border_style: BorderStyle,
     pub border_dashed_length: f32,
     pub border_dashed_gap: f32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    pub background: Background,
-    pub border_color: Background,
+    pub background: B,
+    pub border_color: B,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
     pub corner_smoothing: f32,
@@ -922,7 +954,27 @@ pub struct Quad {
     pub transformation: TransformationMatrix,
 }
 
-impl Default for Quad {
+impl Quad {
+    fn with_colors(&self, background: GpuBackground, border_color: GpuBackground) -> Quad<GpuBackground> {
+        Quad {
+            order: self.order,
+            border_style: self.border_style,
+            border_dashed_length: self.border_dashed_length,
+            border_dashed_gap: self.border_dashed_gap,
+            bounds: self.bounds,
+            content_mask: self.content_mask,
+            background,
+            border_color,
+            corner_radii: self.corner_radii,
+            border_widths: self.border_widths,
+            corner_smoothing: self.corner_smoothing,
+            mask_chain: self.mask_chain,
+            transformation: self.transformation,
+        }
+    }
+}
+
+impl<B: Default> Default for Quad<B> {
     fn default() -> Self {
         Self {
             order: Default::default(),
@@ -980,14 +1032,14 @@ impl From<Underline> for Primitive {
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
-pub struct Shadow {
+pub struct Shadow<B = Background> {
     pub order: DrawOrder,
     pub blur_radius: ScaledPixels,
     pub bounds: Bounds<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     /// The shadow color or gradient.
-    pub color: Background,
+    pub color: B,
     pub element_bounds: Bounds<ScaledPixels>,
     pub element_corner_radii: Corners<ScaledPixels>,
     /// Bit 0: `1` for an inset shadow, `0` for a drop shadow. The remaining 31 bits carry the
@@ -998,12 +1050,31 @@ pub struct Shadow {
 }
 
 impl Shadow {
+    fn with_color(&self, color: GpuBackground) -> Shadow<GpuBackground> {
+        Shadow {
+            order: self.order,
+            blur_radius: self.blur_radius,
+            bounds: self.bounds,
+            corner_radii: self.corner_radii,
+            content_mask: self.content_mask,
+            color,
+            element_bounds: self.element_bounds,
+            element_corner_radii: self.element_corner_radii,
+            inset_and_mask_chain: self.inset_and_mask_chain,
+            corner_smoothing: self.corner_smoothing,
+        }
+    }
+
+
     /// Packs the inset flag and clip-chain reference into one word. The chain reference has a
     /// 7-bit length, so its top bit is always zero and the shift is lossless.
     pub fn pack_inset_and_mask_chain(inset: bool, mask_chain: u32) -> u32 {
         (mask_chain << 1) | inset as u32
     }
 
+}
+
+impl<B> Shadow<B> {
     /// The packed clip-chain reference stored in the high bits of the inset word.
     pub fn mask_chain(&self) -> u32 {
         self.inset_and_mask_chain >> 1
@@ -1012,7 +1083,7 @@ impl Shadow {
     /// Replaces the packed clip-chain reference, preserving the inset flag.
     pub fn set_mask_chain(&mut self, mask_chain: u32) {
         self.inset_and_mask_chain =
-            Self::pack_inset_and_mask_chain(self.inset_and_mask_chain & 1 != 0, mask_chain);
+            Shadow::pack_inset_and_mask_chain(self.inset_and_mask_chain & 1 != 0, mask_chain);
     }
 
     /// Whether this is an inset shadow.
@@ -1369,18 +1440,37 @@ pub struct PathId(pub usize);
 /// A line made up of a series of vertices and control points.
 #[derive(Clone, Debug)]
 #[expect(missing_docs)]
-pub struct Path<P: Clone + Debug + Default + PartialEq> {
+pub struct Path<P: Clone + Debug + Default + PartialEq, B = Background> {
     pub id: PathId,
     pub order: DrawOrder,
     pub bounds: Bounds<P>,
     pub content_mask: ContentMask<P>,
     pub vertices: Vec<PathVertex<P>>,
-    pub color: Background,
+    pub color: B,
     /// Reference to the clip chain (see [`Scene::mask_chains`]); `0` means no chain.
     pub mask_chain: u32,
     start: Point<P>,
     current: Point<P>,
     contour_count: usize,
+}
+
+impl<P: Clone + Debug + Default + PartialEq> Path<P> {
+    /// Replace authoring paint with packed GPU paint for this scene.
+    #[doc(hidden)]
+    pub fn into_gpu(self, color: GpuBackground) -> Path<P, GpuBackground> {
+        Path {
+            id: self.id,
+            order: self.order,
+            bounds: self.bounds,
+            content_mask: self.content_mask,
+            vertices: self.vertices,
+            color,
+            mask_chain: self.mask_chain,
+            start: self.start,
+            current: self.current,
+            contour_count: self.contour_count,
+        }
+    }
 }
 
 impl Path<Pixels> {
@@ -1418,7 +1508,7 @@ impl Path<Pixels> {
             start: self.start.map(|start| start.scale(factor)),
             current: self.current.scale(factor),
             contour_count: self.contour_count,
-            color: self.color,
+            color: self.color.clone(),
             mask_chain: self.mask_chain,
         }
     }
@@ -1498,7 +1588,7 @@ impl Path<Pixels> {
     }
 }
 
-impl<T> Path<T>
+impl<T, B> Path<T, B>
 where
     T: Clone + Debug + Default + PartialEq + PartialOrd + Add<T, Output = T> + Sub<Output = T>,
 {
@@ -1574,6 +1664,35 @@ mod tests {
             content_mask: mask(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn linear_gradient_arena_reuses_shared_ramps_and_remaps_replay() {
+        use crate::{linear_color_stop, linear_gradient, rgb};
+        let a = linear_gradient(90.0, [0.0, 0.5, 1.0].map(|at| linear_color_stop(rgb(0), at)));
+        let b = linear_gradient(90.0, [0.0, 0.25, 0.75, 1.0].map(|at| linear_color_stop(rgb(0xffffff), at)));
+        let mut previous = Scene::default();
+        previous.insert_primitive(quad());
+        assert!(previous.gradient_stops.is_empty());
+        previous.insert_primitive(Quad {
+            background: a.clone(),
+            border_color: a.clone(),
+            ..quad()
+        });
+        assert_eq!(previous.gradient_stops, a.stops());
+        let old = previous.quads[1].background;
+        assert_eq!(previous.quads[1].border_color, old);
+
+        let mut replay = Scene::default();
+        replay.pack_background(&b);
+        replay.replay(1..2, &previous);
+        assert_eq!(replay.gradient_stops, [b.stops(), a.stops()].concat());
+        let expected = a.gpu_packed(Some((4, 3)));
+        assert_ne!(old, expected);
+        assert_eq!(replay.quads[0].background, expected);
+        assert_eq!(replay.quads[0].border_color, expected);
+        replay.clear();
+        assert_eq!(replay.pack_background(&a), old);
     }
 
     #[test]
